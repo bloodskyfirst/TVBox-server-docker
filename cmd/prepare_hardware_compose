@@ -1,0 +1,24 @@
+#!/bin/bash
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# fnOS 文件部署完成后使用 TRIM_APPDEST；仓库内执行时回退到打包前的 app 目录，便于本地验证。
+if [ -n "${TRIM_APPDEST:-}" ]; then
+  app_dest="$TRIM_APPDEST"
+else
+  app_dest="$(cd "${script_dir}/../app" && pwd)"
+fi
+
+detector="${app_dest}/docker/generate-hardware-compose.sh"
+if [ ! -x "$detector" ]; then
+  message="硬件自适配探测脚本不存在或不可执行：${detector}"
+  printf '%s\n' "$message" >&2
+  if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+    printf '[lifecycle:hardware] %s\n' "$message" >> "$TRIM_TEMP_LOGFILE"
+  fi
+  exit 1
+fi
+
+# 文件名为兼容已发布包保留；脚本会校验通用设备类别，并按宿主机实际 CEC 节点生成精确映射。
+exec "$detector"

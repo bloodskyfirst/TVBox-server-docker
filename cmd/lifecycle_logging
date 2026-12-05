@@ -1,0 +1,64 @@
+#!/bin/bash
+
+# fnOS 生命周期脚本与应用容器尚未同时运行，统一把阶段信息写入标准错误和 TRIM_TEMP_LOGFILE。
+# 日志写入失败不能覆盖原始安装结果，因此所有附加写入都按“尽力记录”处理。
+baotvbox_lifecycle_log() {
+  local component="$1"
+  shift
+  local message="$*"
+
+  printf '[lifecycle:%s] %s\n' "$component" "$message" >&2 || true
+  if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+    printf '[lifecycle:%s] %s\n' "$component" "$message" >> "$TRIM_TEMP_LOGFILE" 2>/dev/null || true
+  fi
+}
+
+baotvbox_lifecycle_version() {
+  local helper_dir
+  local manifest_path
+  local version="unknown"
+
+  helper_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  manifest_path="${helper_dir}/../manifest"
+  if [ -f "$manifest_path" ]; then
+    version="$(awk -F= '$1 ~ /^[[:space:]]*version[[:space:]]*$/ { gsub(/[[:space:]]/, "", $2); print $2; exit }' "$manifest_path" 2>/dev/null || true)"
+  fi
+  printf '%s' "${version:-unknown}"
+}
+
+baotvbox_lifecycle_begin() {
+  local action="$1"
+  local stage="$2"
+  local host_arch
+  local user_id
+  local group_id
+
+  host_arch="$(uname -m 2>/dev/null || printf 'unknown')"
+  user_id="$(id -u 2>/dev/null || printf 'unknown')"
+  group_id="$(id -g 2>/dev/null || printf 'unknown')"
+  baotvbox_lifecycle_log "$action" \
+    "阶段=${stage}; 开始; 版本=$(baotvbox_lifecycle_version); 宿主架构=${host_arch}; uid=${user_id}; gid=${group_id}; 应用目录=${TRIM_APPDEST:-<未设置>}"
+}
+
+baotvbox_lifecycle_complete() {
+  local action="$1"
+  local stage="$2"
+  shift 2
+
+  baotvbox_lifecycle_log "$action" "阶段=${stage}; 完成${*:+; $*}"
+}
+
+baotvbox_lifecycle_fail() {
+  local action="$1"
+  local stage="$2"
+  local status="$3"
+  local line="$4"
+  local command="$5"
+
+  # 关闭 ERR trap，避免日志介质本身异常时递归触发失败处理。
+  trap - ERR
+  command="${command//$'\n'/ }"
+  baotvbox_lifecycle_log "$action" \
+    "阶段=${stage}; 失败; 状态码=${status}; 行=${line}; 命令=${command}"
+  exit "$status"
+}

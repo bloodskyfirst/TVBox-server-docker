@@ -1,0 +1,70 @@
+plugins {
+    id "com.android.application"
+}
+
+def androidSpiderVersion = rootProject.file("VERSION").text.trim()
+def androidSpiderVersionParts = androidSpiderVersion.tokenize(".")
+if (androidSpiderVersionParts.size() != 3 || !androidSpiderVersionParts.every { it ==~ /\d+/ }) {
+    throw new GradleException("Android Spider VERSION must use major.minor.patch")
+}
+def androidSpiderVersionCode = androidSpiderVersionParts[0].toInteger() * 10000 +
+        androidSpiderVersionParts[1].toInteger() * 100 +
+        androidSpiderVersionParts[2].toInteger()
+
+android {
+    namespace "com.baotvbox.spiderbridge"
+    compileSdk 34
+
+    defaultConfig {
+        applicationId "com.baotvbox.spiderbridge"
+        minSdk 26
+        targetSdk 34
+        // Android Spider 独立于 BaoTvBox 发版；VERSION 是 APK 与镜像标签的唯一版本源。
+        versionCode androidSpiderVersionCode
+        versionName androidSpiderVersion
+
+        // ReDroid amd64 通过 APK 的 ARM64 原生标记选择 Native Bridge，
+        // 这样第三方 Spider 动态解出的 ARM64 .so 才能在 x86_64 飞牛上执行。
+        ndk {
+            abiFilters "arm64-v8a"
+        }
+        externalNativeBuild {
+            ndkBuild {
+                arguments "NDK_APPLICATION_MK:=src/main/cpp/Application.mk"
+            }
+        }
+    }
+
+    ndkVersion "26.3.11579264"
+
+    externalNativeBuild {
+        ndkBuild {
+            path file("src/main/cpp/Android.mk")
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            signingConfig signingConfigs.debug
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+
+    packagingOptions {
+        resources {
+            excludes += ["META-INF/DEPENDENCIES", "META-INF/LICENSE*", "META-INF/NOTICE*"]
+        }
+    }
+}
+
+dependencies {
+    implementation "androidx.collection:collection:1.4.0"
+    implementation "com.google.code.gson:gson:2.10.1"
+    implementation "com.squareup.okhttp3:okhttp:3.12.11"
+    implementation "org.nanohttpd:nanohttpd:2.3.1"
+}

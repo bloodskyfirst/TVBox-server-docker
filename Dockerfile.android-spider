@@ -1,0 +1,34 @@
+# Android SDK 中的 AAPT2 是 x86_64 可执行文件；固定 APK 构建阶段架构，避免 ARM 构建机缺少 x86_64 动态加载器。
+# 最终 ReDroid 阶段仍由 buildx 按 TARGETPLATFORM 选择 amd64/arm64，不影响运行镜像架构。
+ARG ANDROID_SDK_PLATFORM=linux/amd64
+ARG TARGETARCH
+FROM --platform=${ANDROID_SDK_PLATFORM} ghcr.io/cirruslabs/android-sdk:34@sha256:1c2e7e9c4490dbc1f85364556aa08e550945e6dffb29baab86d5fe2c7be0773a AS apk-build
+
+ARG ANDROID_NDK_VERSION=26.3.11579264
+RUN sdkmanager --install "ndk;${ANDROID_NDK_VERSION}"
+
+WORKDIR /workspace
+COPY android-spider-bridge/ ./
+RUN ./gradlew --no-daemon :app:assembleRelease
+
+# amd64 使用带 Houdini 的固定 ReDroid 基座，执行第三方 JAR 动态解出的 ARM64 原生库。
+# 显式固定摘要和 Native Bridge 参数，避免上游 tag 漂移或镜像默认配置变化。
+FROM --platform=linux/amd64 erstt/redroid:12.0.0_houdini_WSA@sha256:7c1f4355fa245e55cc15fa46ff3be8c347cee73c3eeb5c8b7a6def93013eb54d AS runtime-amd64
+ENTRYPOINT ["/init", "qemu=1", "androidboot.hardware=redroid", "ro.enable.native.bridge.exec64=1", "ro.dalvik.vm.native.bridge=libhoudini.so"]
+
+# arm64 直接执行 ARM64 Spider 原生库，继续使用官方 64 位 ReDroid，不引入无用的 Houdini 层。
+FROM --platform=linux/arm64 redroid/redroid:12.0.0_64only-latest@sha256:a6c464bbedcf1dcb67dbf91f329fbb19bee5b50631f0ca6bda6ed7c41b0e64e2 AS runtime-arm64
+
+# TARGETARCH 由 BuildKit 为每个目标平台注入；单个版本 tag 最终仍输出 amd64/arm64 manifest list。
+FROM runtime-${TARGETARCH} AS runtime
+
+LABEL org.opencontainers.image.title="BaoTvBox Android Spider Bridge"
+LABEL org.opencontainers.image.description="Isolated Android CatVod Spider parser for BaoTvBox"
+
+# APK 只提供无界面的 CatVod 解析服务；最终视频仍由 BaoTvBox 主容器中的 mpv/浏览器播放。
+# ReDroid 基底无法在镜像构建时执行普通 RUN，BuildKit 又会让新建父目录沿用 COPY --chmod。
+# 因此 APK 与父目录统一使用 0755，避免 PackageManager 因目录无执行权限而无法扫描系统应用。
+COPY --from=apk-build --chown=0:0 --chmod=0755 /workspace/app/build/outputs/apk/release/app-release.apk \
+  /system/app/BaoTvBoxSpiderBridge/BaoTvBoxSpiderBridge.apk
+COPY --chmod=0644 android-spider-bridge/docker/baotvbox-spider.rc /system/etc/init/baotvbox-spider.rc
+COPY --chmod=0755 android-spider-bridge/docker/baotvbox-control-bridge.sh /system/bin/baotvbox-control-bridge

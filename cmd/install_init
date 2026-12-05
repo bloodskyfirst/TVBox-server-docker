@@ -1,0 +1,12 @@
+#!/bin/bash
+set -Eeuo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck disable=SC1091
+source "${script_dir}/lifecycle_logging"
+export BAOTVBOX_LIFECYCLE_ACTION=install
+trap 'baotvbox_lifecycle_fail "$BAOTVBOX_LIFECYCLE_ACTION" init "$?" "$LINENO" "$BASH_COMMAND"' ERR
+
+# fnOS 会在 app.tgz 解包到目标目录前调用 install_init；此阶段只能做不依赖应用文件的初始化。
+baotvbox_lifecycle_begin install init
+baotvbox_lifecycle_complete install init "等待 fnOS 部署应用文件"

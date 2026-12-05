@@ -1,0 +1,71 @@
+#!/bin/bash
+set -euo pipefail
+
+log() {
+  printf '[baotvbox-uninstall] %s\n' "$*" >&2
+}
+
+fail() {
+  local message="$1"
+
+  log "$message"
+  if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+    printf '%s\n' "$message" > "$TRIM_TEMP_LOGFILE"
+  fi
+  exit 1
+}
+
+resolve_data_dir() {
+  local candidate
+
+  if [ -n "${BAOTVBOX_DATA_DIR:-}" ]; then
+    printf '%s' "$BAOTVBOX_DATA_DIR"
+    return
+  fi
+
+  # fnOS 会把 config/resource 声明的数据共享目录按冒号连接；优先选择本应用的 data 子目录。
+  IFS=':' read -r -a data_share_paths <<< "${TRIM_DATA_SHARE_PATHS:-}"
+  for candidate in "${data_share_paths[@]}"; do
+    case "$candidate" in
+      */bao-tv-box/data)
+        printf '%s' "$candidate"
+        return
+        ;;
+    esac
+  done
+
+  printf '/var/apps/%s/shares/bao-tv-box/data' "${TRIM_APPNAME:-bao-tv-box}"
+}
+
+action="${wizard_data_action:-keep}"
+if [ "$action" != "delete" ]; then
+  log "保留应用数据（action=${action}）"
+  exit 0
+fi
+
+data_dir="$(resolve_data_dir)"
+case "$data_dir" in
+  */bao-tv-box/data)
+    ;;
+  *)
+    fail "拒绝清理危险数据路径：${data_dir:-<empty>}"
+    ;;
+esac
+
+if [ ! -d "$data_dir" ]; then
+  log "数据目录不存在，无需清理：${data_dir}"
+  exit 0
+fi
+
+canonical_data_dir="$(cd "$data_dir" && pwd -P)"
+case "$canonical_data_dir" in
+  */bao-tv-box/data)
+    ;;
+  *)
+    fail "拒绝清理危险数据路径：${canonical_data_dir:-<empty>}"
+    ;;
+esac
+
+# 只删除目录内容，保留 fnOS 管理的数据共享根目录和权限。
+find "$canonical_data_dir" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+log "已清理应用数据：${canonical_data_dir}"

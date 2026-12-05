@@ -1,0 +1,112 @@
+include:
+  # fnOS 会在 install_callback 之前首次解析 Compose，因此必须在解析阶段直接选择是否引入 Spider 服务。
+  # 默认文件不声明任何服务，避免关闭时仍拉取约 0.8 GB 的 Android 镜像。
+  - path: ./docker-compose.android-${wizard_android_spider_enabled:-0}.yaml
+
+services:
+  baotvbox:
+    image: ccr.ccs.tencentyun.com/baotvbox/bao-tv-box:latest
+    container_name: bao-tv-box
+    restart: unless-stopped
+    environment:
+      - TZ=Asia/Shanghai
+      - BAOTVBOX_PORT=8088
+      - BAOTVBOX_DATA_DIR=/data
+      - BAOTVBOX_REMOTE_HOST=${baotvbox_host_lan_address:-}
+      - OMNIBOX_SUBSCRIPTION_URL=${wizard_subscription_url:-}
+      # 纯 API 网关：本机显示会话、mpv 本地播放与遥控监听均已退役，KIOSK/DISPLAY/MPV/REMOTE_DEVICE 变量不再注入。
+      - BAOTVBOX_HARDWARE_PROFILE=auto
+      - BAOTVBOX_HOST_ASOUND_ROOT=/host/proc/asound
+      - BAOTVBOX_DRPY_SOCKET=/run/baotvbox-drpy/worker.sock
+      - BAOTVBOX_DRPY_TOKEN=${wizard_drpy_token:-baotvbox-drpy-local}
+      - BAOTVBOX_ANDROID_SPIDER_ENABLED=${wizard_android_spider_enabled:-0}
+      - BAOTVBOX_ANDROID_SPIDER_URL=http://baotvbox-drpy-egress:5761
+      - BAOTVBOX_ANDROID_SPIDER_TOKEN=${wizard_android_spider_token:-baotvbox-android-local}
+      - BAOTVBOX_APP_LOG=/var/log/apps/bao-tv-box.log
+      - BAOTVBOX_LOG_PREFIX=main
+    # 纯 API 网关：不再需要 TTY(4/5)、DRM 显示(226)设备授权与终端配置特权。
+    # evdev 输入(13)保留给 HDMI PCM 插孔检测（读取 /dev/input 与 evtest），ALSA 声卡(116)给音频设备诊断与测试音。
+    # 宿主机设备树始终存在，容器入口按实际设备创建最小链接。
+    device_cgroup_rules:
+      - "c 13:* rwm"
+      - "c 116:* rwm"
+    volumes:
+      # Docker 默认可能屏蔽 /proc/asound；生命周期脚本仅在宿主机存在 ALSA 状态时添加只读挂载。
+      # BAOTVBOX_DYNAMIC_ASOUND_BEGIN
+      # BAOTVBOX_DYNAMIC_ASOUND_END
+      - /dev:/host/dev
+      - /run:/host/run:ro
+      - /var/apps/bao-tv-box/shares/bao-tv-box/data:/data
+      - /var/log/apps/bao-tv-box.log:/var/log/apps/bao-tv-box.log
+      - baotvbox_drpy_run:/run/baotvbox-drpy
+    ports:
+      - "${wizard_baotvbox_host_port:-8088}:8088"
+
+  baotvbox-drpy:
+    image: ccr.ccs.tencentyun.com/baotvbox/bao-tv-box:latest
+    container_name: bao-tv-box-drpy
+    restart: unless-stopped
+    command: ["./scripts/container-log-wrapper.sh", "drpy", "node", "dist/drpy/index.js"]
+    environment:
+      - TZ=Asia/Shanghai
+      - BAOTVBOX_DRPY_SOCKET=/run/baotvbox-drpy/worker.sock
+      - BAOTVBOX_DRPY_TOKEN=${wizard_drpy_token:-baotvbox-drpy-local}
+      - BAOTVBOX_DRPY_EGRESS_URL=http://baotvbox-drpy-egress:5759
+      - BAOTVBOX_DRPY_CONCURRENCY=1
+      - BAOTVBOX_APP_LOG=/var/log/apps/bao-tv-box.log
+      - BAOTVBOX_LOG_PREFIX=drpy
+    volumes:
+      - baotvbox_drpy_run:/run/baotvbox-drpy
+      - /var/log/apps/bao-tv-box.log:/var/log/apps/bao-tv-box.log
+    networks:
+      - drpy_runtime
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    mem_limit: 256m
+    pids_limit: 64
+
+  baotvbox-drpy-egress:
+    image: ccr.ccs.tencentyun.com/baotvbox/bao-tv-box:latest
+    container_name: bao-tv-box-drpy-egress
+    restart: unless-stopped
+    command: ["./scripts/container-log-wrapper.sh", "egress", "node", "dist/drpy/egressProxy.js"]
+    environment:
+      - TZ=Asia/Shanghai
+      - BAOTVBOX_DRPY_EGRESS_PORT=5759
+      - BAOTVBOX_ANDROID_EGRESS_PORT=5760
+      - BAOTVBOX_ANDROID_BRIDGE_GATEWAY_PORT=5761
+      - BAOTVBOX_ANDROID_BRIDGE_HOST=baotvbox-android-spider
+      - BAOTVBOX_ANDROID_BRIDGE_PORT=9979
+      - BAOTVBOX_APP_LOG=/var/log/apps/bao-tv-box.log
+      - BAOTVBOX_LOG_PREFIX=egress
+    volumes:
+      - /var/log/apps/bao-tv-box.log:/var/log/apps/bao-tv-box.log
+    networks:
+      - default
+      - drpy_runtime
+      - android_runtime
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=8m
+    mem_limit: 128m
+    pids_limit: 32
+
+volumes:
+  baotvbox_drpy_run:
+
+networks:
+  drpy_runtime:
+    internal: true
+  # Android 需要默认公网路由兼容忽略系统代理的第三方 JAR；镜像启动脚本会在 Android 网络表中
+  # 动态加入私网、链路本地和保留地址黑洞路由。主 BaoTvBox 仍使用 default 网络访问 OmniBox 和局域网。
+  android_runtime:
+    internal: false
