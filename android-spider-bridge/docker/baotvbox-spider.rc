@@ -1,0 +1,30 @@
+on property:sys.boot_completed=1
+    start baotvbox-spider-start
+    start baotvbox-spider-log
+    start baotvbox-spider-control
+
+# 预装应用通常会收到系统 BOOT_COMPLETED；这里同时守护 APK 进程。第三方原生库可能以 SIGILL/SIGSEGV
+# 绕过 Java 异常处理直接杀死进程，Android 的崩溃抑制又可能停止 START_STICKY 重启，因此由 init 定期补拉。
+# 必须由 root init 直接启动前台服务；自定义广播内再调用 startForegroundService 会被 Android 12 的后台启动限制拒绝。
+service baotvbox-spider-start /system/bin/baotvbox-control-bridge supervise
+    class late_start
+    user root
+    group root
+    disabled
+    restart_period 5
+
+# 只收集桥接服务及 Android 运行时异常，并写入 fnOS 的统一应用日志，避免完整 logcat 持续刷盘。
+service baotvbox-spider-log /system/bin/sh -c "exec /system/bin/logcat -v threadtime BaoTvBoxSpider:V AndroidRuntime:E PackageManager:W '*:S' | /system/bin/toybox sed 's/^/[container:android] /' >> /baotvbox.log 2>&1"
+    class late_start
+    user root
+    group root
+    disabled
+
+# 同步全局 HTTP 代理并按需转发虚拟 Android 屏幕操作。脚本只监听应用私有目录的文件事件，
+# 不开放额外网络端口，也不会把宿主机显示、输入或数据目录映射给第三方 JAR。
+service baotvbox-spider-control /system/bin/baotvbox-control-bridge
+    class late_start
+    user root
+    group root shell graphics input inet
+    disabled
+    restart_period 5

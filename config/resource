@@ -1,0 +1,32 @@
+{
+  "docker-project": {
+    "projects": [
+      {
+        "name": "bao-tv-box",
+        "path": "docker"
+      }
+    ]
+  },
+  "data-share": {
+    "shares": [
+      {
+        "name": "bao-tv-box",
+        "permission": {
+          "rw": [
+            "docker-bao-tv-box"
+          ]
+        }
+      },
+      {
+        "name": "bao-tv-box/data",
+        "permission": {
+          "rw": [
+            "docker-bao-tv-box"
+          ]
+        }
+      }
+    ]
+  },
+  "memory": 2048,
+  "storage": 2048
+}

@@ -1,0 +1,46 @@
+services:
+  baotvbox-android-spider:
+    image: ccr.ccs.tencentyun.com/baotvbox/bao-tv-box-android-spider:latest
+    container_name: bao-tv-box-android-spider
+    restart: unless-stopped
+    privileged: true
+    command:
+      - androidboot.use_memfd=1
+      - androidboot.redroid_width=320
+      - androidboot.redroid_height=180
+      - androidboot.redroid_dpi=120
+      - androidboot.redroid_fps=5
+      # ReDroid 不读取 Docker 的 resolv.conf。通过官方启动参数把 Docker 内置 DNS 写入 Android
+      # LinkProperties，使忽略 Java/系统代理的第三方 JAR 也能解析公网域名。
+      - androidboot.redroid_net_ndns=1
+      - androidboot.redroid_net_dns1=127.0.0.11
+      - androidboot.baotvbox_docker_dns=127.0.0.11
+      - androidboot.baotvbox_spider_token=${wizard_android_spider_token:-baotvbox-android-local}
+      # 标准 HTTP/HTTPS 仍优先经受控出口；直接联网仅作为第三方 JAR 忽略代理时的兼容回退，
+      # Android 启动脚本会阻断 RFC1918、链路本地、CGNAT 和保留地址。
+      - androidboot.baotvbox_egress_host=baotvbox-drpy-egress
+      - androidboot.baotvbox_egress_port=5760
+      - androidboot.baotvbox_bridge_gateway_port=5761
+    healthcheck:
+      # /health 会在 APK 内重新解析服务名并连接受控出口，避免只检查进程造成假健康。
+      test: ["CMD-SHELL", "[ \"$(/system/bin/getprop sys.baotvbox.spider.network_policy_ready)\" = \"1\" ] && /system/bin/pidof com.baotvbox.spiderbridge >/dev/null 2>&1 && printf 'GET /health HTTP/1.0\\r\\nConnection: close\\r\\n\\r\\n' | /system/bin/timeout 3 /system/bin/nc -w 2 127.0.0.1 9979 | /system/bin/grep -q '200 OK'"]
+      interval: 10s
+      timeout: 3s
+      retries: 12
+      start_period: 60s
+    volumes:
+      # 只持久化应用级登录凭证、WebView Cookie/存储、数据库和业务文件。
+      # ReDroid 启动时会重新挂载 /data，因此先把卷放在系统盘外，再由容器内脚本逐目录 bind mount。
+      # 不挂载整个 Android /data，也不保留 cache/code_cache，避免系统状态和旧 APK 缓存影响镜像升级。
+      - baotvbox_android_app_data:/baotvbox-persist
+      - /var/log/apps/bao-tv-box.log:/baotvbox.log
+    networks:
+      - android_runtime
+    mem_limit: 1536m
+    # x86_64 Houdini 完成 46 源审计后约使用 1.0 GiB 内存；ReDroid 稳定运行约需 950 个线程/进程，
+    # 启动和加载真实 Spider 时峰值可超过 1100；512 MiB 和 1024 个进程/线程限制都会触发系统进程重启。
+    pids_limit: 2048
+    stop_grace_period: 30s
+
+volumes:
+  baotvbox_android_app_data:

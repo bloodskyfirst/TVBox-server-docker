@@ -1,0 +1,12 @@
+#!/bin/bash
+set -Eeuo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck disable=SC1091
+source "${script_dir}/lifecycle_logging"
+export BAOTVBOX_LIFECYCLE_ACTION=upgrade
+trap 'baotvbox_lifecycle_fail "$BAOTVBOX_LIFECYCLE_ACTION" callback "$?" "$LINENO" "$BASH_COMMAND"' ERR
+
+baotvbox_lifecycle_begin upgrade callback
+"${script_dir}/prepare_hardware_compose"
+baotvbox_lifecycle_complete upgrade callback "已完成硬件探测与 Compose 校验，等待 fnOS 编排容器"
