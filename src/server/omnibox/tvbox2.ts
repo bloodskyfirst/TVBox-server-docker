@@ -26,7 +26,8 @@ import type { CloudDriveResolver } from "../cloudDriveService";
 import type { DrpyExecutor } from "../drpyExecutor";
 import { MissingSourcePlayUrlError } from "../indirectPlayResolver";
 import type { SourceProxyResponse } from "../sourceAdapterRegistry";
-import { readTvBoxConfigResponse } from "./tvboxConfig";
+import { parseTvBoxConfigText, readTvBoxConfigResponse } from "./tvboxConfig";
+import { tryDecryptSubscription } from "../subscriptionDecrypt";
 import { createAndroidSpiderSourceKey, normalizeAndroidSpiderProxyPlay, resolveTvBox2AndroidSpiderSite } from "./tvbox2AndroidSpider";
 import {
   isTvBox2LiveSource,
@@ -1212,7 +1213,17 @@ export class TvBox2Adapter {
         if (!response.ok) {
           throw new Error(`OmniBox TVBox2 subscription failed with HTTP ${response.status}`);
         }
-        const value = await readTvBox2ConfigResponse(response);
+        let value: TvBox2Config;
+        try {
+          value = await readTvBox2ConfigResponse(response);
+        } catch (error: unknown) {
+          // 明文解析失败（加密/导航类接口）时，自动交给上游解码服务拿明文再解析一次。
+          const plaintext = await tryDecryptSubscription(subscriptionUrl, this.fetchImpl);
+          if (!plaintext) {
+            throw error;
+          }
+          value = parseTvBoxConfigText(plaintext) as TvBox2Config;
+        }
         // 被全部调用方取消的旧请求即使迟到返回，也不能污染后续请求的缓存。
         if (this.pendingSubscription === currentPending && !controller.signal.aborted) {
           this.subscriptionCache = {

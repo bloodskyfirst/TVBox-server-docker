@@ -256,7 +256,15 @@ process_command() {
     result="ok"
     case "${operation}" in
         start)
-            /system/bin/am start --activity-single-top -n com.baotvbox.spiderbridge/.SpiderInteractionActivity >/dev/null 2>&1 || result="error:无法启动 Android 登录界面"
+            # 应用进程被低内存回收后 am start 会直接失败。先补拉前台服务再启动交互窗口，
+            # 否则调用方拿到的是「执行失败」，连重试的机会都没有。
+            if ! /system/bin/pidof com.baotvbox.spiderbridge >/dev/null 2>&1; then
+                /system/bin/am start-foreground-service -n com.baotvbox.spiderbridge/.SpiderBridgeService >/dev/null 2>&1
+                /system/bin/sleep 1
+            fi
+            /system/bin/am start --activity-single-top -n com.baotvbox.spiderbridge/.SpiderInteractionActivity >/dev/null 2>&1 || \
+                /system/bin/am start -n com.baotvbox.spiderbridge/.SpiderInteractionActivity >/dev/null 2>&1 || \
+                result="error:无法启动 Android 登录界面"
             ;;
         capture)
             owner="$(owner_of_control_dir)"
@@ -301,20 +309,51 @@ process_command() {
     publish_result "${request_id}" "${result}"
 }
 
+# 一次事件处理不应长期持有锁。进程被信号杀死时 mkdir 留下的锁不会自动释放，
+# 之后每个登录/播放命令都会被静默丢弃，调用方表现成固定的「登录控制器响应超时」。
+LOCK_MAX_HOLD_SECONDS=20
+LOCK_WAIT_ATTEMPTS=10
+LOCK_WAIT_SECONDS=0.2
+
+acquire_lock() {
+    attempt=1
+    while [ "${attempt}" -le "${LOCK_WAIT_ATTEMPTS}" ]; do
+        if /system/bin/mkdir "${LOCK_DIR}" 2>/dev/null; then
+            /system/bin/date +%s > "${LOCK_DIR}/created" 2>/dev/null
+            return 0
+        fi
+        created="$(/system/bin/cat "${LOCK_DIR}/created" 2>/dev/null)"
+        case "${created}" in ''|*[!0-9]*) created=0 ;; esac
+        now="$(/system/bin/date +%s)"
+        # 没有时间戳（旧版本留下的锁）或已超时，一律视为残留并清理。
+        if [ "${created}" -eq 0 ] || [ "$((now - created))" -gt "${LOCK_MAX_HOLD_SECONDS}" ]; then
+            log_info "Stale control lock removed after $((now - created))s"
+            /system/bin/rm -rf "${LOCK_DIR}"
+            continue
+        fi
+        attempt=$((attempt + 1))
+        /system/bin/sleep "${LOCK_WAIT_SECONDS}"
+    done
+    return 1
+}
+
 handle_events() {
     retry_proxy="${1:-0}"
-    if ! /system/bin/mkdir "${LOCK_DIR}" 2>/dev/null; then return; fi
+    lock_acquired=0
+    if acquire_lock; then lock_acquired=1; fi
     if [ "${retry_proxy}" -eq 1 ]; then
-        retry_system_proxy || true
-    else
+        if [ "${lock_acquired}" -eq 1 ]; then retry_system_proxy || true; fi
+    elif [ "${lock_acquired}" -eq 1 ]; then
         sync_system_proxy
         sync_status=$?
         if [ "${sync_status}" -ne 0 ] && [ "${sync_status}" -ne 2 ]; then
             log_info "Controlled Android system proxy event sync failed"
         fi
     fi
+    # 拿不到锁也必须处理命令：command 文件靠 mv 到 command.work 抢占，本身幂等。
+    # 直接丢弃事件只会让调用方等满 6 秒后报超时，等于把控制器做成死的。
     process_command
-    /system/bin/rmdir "${LOCK_DIR}" 2>/dev/null
+    if [ "${lock_acquired}" -eq 1 ]; then /system/bin/rm -rf "${LOCK_DIR}" 2>/dev/null; fi
 }
 
 should_handle_event() {
@@ -349,8 +388,33 @@ if ! prepare_public_network_policy; then exit 1; fi
 /system/bin/setprop "${PERSISTENCE_READY_PROPERTY}" 1
 log_info "Persistent Spider login data ready: shared preferences, WebView, databases and files"
 while [ ! -d "${CONTROL_DIR}" ]; do /system/bin/sleep 1; done
-/system/bin/rmdir "${LOCK_DIR}" 2>/dev/null
+# 上一次进程被杀死时可能同时留下锁和半条命令，先清掉，否则首个请求会被判「控制器正忙」。
+/system/bin/rm -rf "${LOCK_DIR}" 2>/dev/null
+/system/bin/rm -f "${CONTROL_DIR}/command" "${CONTROL_DIR}/command.work" 2>/dev/null
 confirm_immersive_mode
-retry_system_proxy 1 || true
+# 代理同步失败不允许阻塞监听：启动只同步一次，后续交给轮询循环按间隔重试。
+# 旧实现用 retry_system_proxy 1 最多重试 60 秒，这期间没有任何监听，容器重启后第一分钟
+# 所有播放与登录请求都会固定报「Android 登录控制器响应超时」。
+sync_system_proxy || true
 process_command
-exec /system/bin/inotifyd /system/bin/baotvbox-control-bridge "${CONTROL_DIR}:mncw"
+
+# ReDroid 自带的 inotifyd 不支持 m（moved_to）事件：实测掩码 mncw 只会投递 n/c/w，
+# 进程命令行里的掩码也被改写成 ncw。而 APK 提交命令用的是「写临时文件再重命名」，
+# 只产生 m 事件，因此 inotifyd 永远看不到 command，播放与登录固定 6 秒后超时。
+# 改为 200ms 轮询：command 靠 mv 到 command.work 抢占，本身幂等，不会重复处理。
+proxy_poll_counter=0
+while [ -d "${CONTROL_DIR}" ]; do
+    if [ -f "${CONTROL_DIR}/command" ]; then
+        handle_events 0
+        proxy_poll_counter=0
+    else
+        proxy_poll_counter=$((proxy_poll_counter + 1))
+        if [ "${proxy_poll_counter}" -ge 10 ]; then
+            proxy_poll_counter=0
+            sync_system_proxy || true
+        fi
+    fi
+    /system/bin/sleep 0.2
+done
+log_info "Spider control directory disappeared; control bridge exiting"
+exit 1

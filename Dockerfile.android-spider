@@ -9,7 +9,8 @@ RUN sdkmanager --install "ndk;${ANDROID_NDK_VERSION}"
 
 WORKDIR /workspace
 COPY android-spider-bridge/ ./
-RUN ./gradlew --no-daemon :app:assembleRelease
+# 用 sh 显式调用，不依赖 gradlew 的可执行位和 shebang，避免 Windows 构建上下文带来的差异。
+RUN sh ./gradlew --no-daemon :app:assembleRelease
 
 # amd64 使用带 Houdini 的固定 ReDroid 基座，执行第三方 JAR 动态解出的 ARM64 原生库。
 # 显式固定摘要和 Native Bridge 参数，避免上游 tag 漂移或镜像默认配置变化。

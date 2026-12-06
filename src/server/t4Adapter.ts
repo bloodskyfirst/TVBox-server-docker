@@ -86,6 +86,31 @@ export function normalizeT4MediaUrl(value: string): string | undefined {
   }
 }
 
+/** 电视端确定无法播放的剧集协议：只有这些才从播放串里剔除。 */
+const T4_UNPLAYABLE_EPISODE_PROTOCOLS = new Set(["p2p:", "thunder:", "magnet:", "ed2k:", "ftp:", "sftp:", "file:", "data:"]);
+
+/**
+ * 剧集列表的保留规则。与 normalizeT4MediaUrl 不同，这里不要求 HTTP：
+ * 第三方 JAR 常用 `hg1dm:`、`pgc@...` 这类只有它自己才能解析的令牌，
+ * 无差别丢弃会让整个详情页变成空列表，因此除确定无解的协议外一律原样交给客户端。
+ */
+export function normalizeT4EpisodeValue(value: string): string | undefined {
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+  const scheme = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(trimmed);
+  const protocol = scheme ? `${scheme[1].toLowerCase()}:` : undefined;
+  if (protocol === "http:" || protocol === "https:") {
+    return trimmed;
+  }
+  if (protocol && T4_UNPLAYABLE_EPISODE_PROTOCOLS.has(protocol)) {
+    return undefined;
+  }
+  // 播放串以 $ 分隔集名与地址、以 # 分集，令牌里出现这两个字符或空白会把整条线路拆坏。
+  return /[#$]/.test(trimmed) || /\s/.test(trimmed) ? undefined : trimmed;
+}
+
 /** 播放结果是否需要走 /stream 反代：源站要求 Referer/Cookie/Origin 时 webOS 无法直连。 */
 export function playRequiresStreamProxy(play: Pick<ResolvedPlay, "headers">): boolean {
   return Object.entries(play.headers ?? {}).some(([name, value]) => HEADER_GATED_NAMES.has(name.toLowerCase()) && Boolean(value.trim()));
@@ -153,8 +178,8 @@ export function mediaDetailToT4Vod(detail: MediaDetail): T4Vod {
   const lineEpisodes: string[][] = [];
   const lineIndexByName = new Map<string, number>();
   for (const episode of detail.episodes) {
-    const playUrl = normalizeT4MediaUrl(episode.playUrl);
-    // p2p:/thunder: 等非 HTTP 剧集地址在电视上必然失败，直接从播放串里剔除。
+    const playUrl = normalizeT4EpisodeValue(episode.playUrl);
+    // 只剔除 p2p:/thunder:/magnet: 这类电视端无解的地址；自定义令牌必须保留，否则详情页会空。
     if (!playUrl) {
       continue;
     }

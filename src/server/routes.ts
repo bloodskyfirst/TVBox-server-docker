@@ -24,6 +24,7 @@ import type { BaoTvBoxConfig } from "./config";
 import { registerContentSourceRoutes } from "./contentSourceRoutes";
 import { registerDiagnosticsRoutes } from "./diagnosticsRoutes";
 import { AndroidSpiderServiceExecutor, type AndroidSpiderExecutor } from "./androidSpiderExecutor";
+import { startAndroidSpiderWarmup } from "./androidSpiderWarmup";
 import { DefaultCloudDriveService } from "./cloudDriveService";
 import { DrpyServiceExecutor, type DrpyExecutor } from "./drpyExecutor";
 import { createIndirectPlayResolver } from "./indirectPlayResolver";
@@ -41,6 +42,7 @@ import type { AdapterRequestContext, ProgressStore, RouteDependencies } from "./
 import { readHeaderString, readString } from "./routeReaders";
 import { registerSettingsRoutes } from "./settingsRoutes";
 import { registerStreamRoutes } from "./streamRoutes";
+import { registerSubscriptionDecryptRoutes } from "./subscriptionDecryptRoutes";
 import { registerT4Routes } from "./t4Routes";
 import { scheduleDailySourceCatalogPrewarm, SourceCatalogCache, type SourceCatalogPrewarmReport, type SourceCatalogWarmupInput } from "./sourceCatalogCache";
 import { createDefaultSourceAdapterRegistry, type SourceAdapter } from "./sourceAdapterRegistry";
@@ -665,6 +667,21 @@ export async function registerRoutes(app: FastifyInstance, config: BaoTvBoxConfi
   }
   const stopPlayerResources = () => stopPlayerRouteResources(playerRouteState, browserStreamTranscoder, player);
 
+  // Android 容器冷启动要 40 秒左右；启动后主动预热一次，把这段成本从用户第一次点播放挪到后台。
+  // 注入 adapter 的场景（测试/离线）没有真实 Android 容器，直接跳过。
+  const androidSpiderWarmupDisabled = process.env.BAOTVBOX_ANDROID_SPIDER_WARMUP === "0";
+  const stopAndroidSpiderWarmup =
+    androidSpiderExecutor && !dependencies.adapter && !dependencies.disableAndroidSpiderWarmup && !androidSpiderWarmupDisabled
+      ? startAndroidSpiderWarmup({
+          executor: androidSpiderExecutor,
+          logger: {
+            info: (data, message) => app.log.info(data, message),
+            warn: (data, message) => app.log.warn(data, message)
+          },
+          resolveAdapter: adapterForBackgroundSync
+        })
+      : undefined;
+
   // 关闭顺序保持为：标题服务 -> 预热任务 -> 播放器资源 -> SQLite。
   app.addHook("onClose", async () => {
     let shutdownError: unknown;
@@ -672,6 +689,7 @@ export async function registerRoutes(app: FastifyInstance, config: BaoTvBoxConfi
       clearTimeout(startupSourceCatalogPrewarmTimer);
     }
     cancelSourceCatalogPrewarm?.();
+    stopAndroidSpiderWarmup?.stop();
     acceptSourceCatalogWarmups = false;
     sourceCatalogWarmupQueue.length = 0;
     sourceCatalogPrewarmAbortController.abort(new Error("source catalog prewarm cancelled during shutdown"));
@@ -757,4 +775,6 @@ export async function registerRoutes(app: FastifyInstance, config: BaoTvBoxConfi
     remoteHost: config.remoteHost
   });
   registerStreamRoutes({ app, port: config.port, remoteHost: config.remoteHost });
+  // 加密/导航类订阅的解密中转：把密文/导航地址转成明文 TVBox 配置供订阅探测解析。
+  registerSubscriptionDecryptRoutes({ app });
 }

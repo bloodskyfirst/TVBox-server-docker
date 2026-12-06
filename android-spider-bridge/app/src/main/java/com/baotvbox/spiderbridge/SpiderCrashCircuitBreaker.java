@@ -31,6 +31,8 @@ final class SpiderCrashCircuitBreaker {
     private static final String ACTIVE_STARTED_AT_KEY = "active_started_at";
     private static final String ACTIVE_FAILURE_KEY = "active_failure";
     private static final String QUARANTINE_PREFIX = "quarantine.";
+    // 看门狗主动杀进程前留下标记；重启后据此区分"我们自己的超时"和"第三方 JAR 真崩溃"。
+    private static final String WATCHDOG_KILL_SOURCE_KEY = "watchdog_kill_source";
     private static final String QUARANTINE_API_SUFFIX = ".api";
     private static final String QUARANTINE_FINGERPRINT_SUFFIX = ".jar_fingerprint";
     private static final String QUARANTINE_OPERATION_SUFFIX = ".operation";
@@ -94,6 +96,7 @@ final class SpiderCrashCircuitBreaker {
                 .putString(ACTIVE_OPERATION_KEY, operation)
                 .putLong(ACTIVE_STARTED_AT_KEY, now)
                 .remove(ACTIVE_FAILURE_KEY)
+                .remove(WATCHDOG_KILL_SOURCE_KEY)
                 .commit();
         if (!saved) throw new IllegalStateException("无法记录 Android Spider 执行状态");
     }
@@ -110,8 +113,28 @@ final class SpiderCrashCircuitBreaker {
                 .commit();
     }
 
+    /**
+     * 看门狗因单次执行超时而主动终止进程时调用：只记录"当时在跑的源"，
+     * 重启后 {@link #recoverInterruptedExecution()} 会据此跳过隔离，因为这不是源把进程搞崩的。
+     */
+    static void markWatchdogRestart() {
+        SpiderCrashCircuitBreaker recorder = activeRecorder;
+        if (recorder != null) recorder.persistWatchdogKill();
+    }
+
+    private synchronized void persistWatchdogKill() {
+        String sourceKey = preferences.getString(ACTIVE_SOURCE_KEY, "");
+        if (sourceKey == null || sourceKey.isEmpty()) return;
+        if (!preferences.edit().putString(WATCHDOG_KILL_SOURCE_KEY, sourceKey).commit()) {
+            Log.e(TAG, "Failed to persist watchdog restart marker source=" + sourceKey);
+        }
+    }
+
     private synchronized void recoverInterruptedExecution() {
         String sourceKey = preferences.getString(ACTIVE_SOURCE_KEY, "");
+        String watchdogSource = safeValue(preferences.getString(WATCHDOG_KILL_SOURCE_KEY, ""), "");
+        // 标记只对本次重启有效，读完立即清除，避免影响后续真实崩溃的归因。
+        preferences.edit().remove(WATCHDOG_KILL_SOURCE_KEY).commit();
         if (sourceKey == null || sourceKey.isEmpty()) return;
 
         String api = safeValue(preferences.getString(ACTIVE_API_KEY, ""), "csp_unknown");
@@ -122,6 +145,13 @@ final class SpiderCrashCircuitBreaker {
         if (!isFreshActiveLease(startedAt, System.currentTimeMillis())) {
             finish(sourceKey);
             Log.w(TAG, "Discarded expired Spider interaction lease source=" + sourceKey + ", startedAt=" + startedAt);
+            return;
+        }
+        if (sourceKey.equals(watchdogSource)) {
+            // 这是桥自己因超时杀掉了进程：源没有把进程搞崩，只清租约，不写 24 小时隔离。
+            finish(sourceKey);
+            Log.w(TAG, "Spider watchdog restarted process during source=" + sourceKey
+                    + ", api=" + api + ", operation=" + operation + "; lease cleared without quarantine");
             return;
         }
         long quarantineUntil = System.currentTimeMillis() + QUARANTINE_DURATION_MS;

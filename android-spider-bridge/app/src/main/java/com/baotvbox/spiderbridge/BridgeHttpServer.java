@@ -116,7 +116,7 @@ final class BridgeHttpServer extends NanoHTTPD {
                 : new JsonArray();
 
         Object value = executionGuard.call(() -> crashCircuitBreaker.call(source.sourceKey, source.api, source.jar, operation,
-                () -> runtime.execute(source, operation, args)));
+                () -> runtime.execute(source, operation, args)), source.api + "/" + operation);
         JsonObject payload = new JsonObject();
         payload.add("result", resultElement(value));
         Log.i(TAG, "Spider execute source=" + source.sourceKey + ", operation=" + operation);
@@ -128,7 +128,7 @@ final class BridgeHttpServer extends NanoHTTPD {
         String sessionId = string(request, "sessionId");
         JsonObject command = object(request, "command");
         Object value = executionGuard.call(() -> crashCircuitBreaker.call(source.sourceKey, source.api, source.jar, "interaction",
-                () -> runtime.interact(source, sessionId, command)));
+                () -> runtime.interact(source, sessionId, command)), source.api + "/interaction");
         JsonObject payload = new JsonObject();
         payload.add("result", resultElement(value));
         Log.i(TAG, "Spider interaction source=" + source.sourceKey + ", command=" + string(command, "type"));
@@ -149,7 +149,7 @@ final class BridgeHttpServer extends NanoHTTPD {
         SpiderRuntime.SourceDescriptor source = SpiderRuntime.SourceDescriptor.from(object(request, "source"));
         Map<String, String> params = stringMap(object(request, "params"));
         return proxyResponse(executionGuard.call(() -> crashCircuitBreaker.call(source.sourceKey, source.api, source.jar, "proxy",
-                () -> runtime.proxy(source, params))), source.sourceKey);
+                () -> runtime.proxy(source, params)), source.api + "/proxy"), source.sourceKey);
     }
 
     private Response proxyGet(IHTTPSession session) {
@@ -160,7 +160,7 @@ final class BridgeHttpServer extends NanoHTTPD {
             params.putAll(session.getHeaders());
             String guardedSourceKey = sourceKey == null ? "recent" : sourceKey;
             return proxyResponse(executionGuard.call(() -> crashCircuitBreaker.call(guardedSourceKey, "csp_unknown", guardedSourceKey, "proxy",
-                    () -> runtime.proxy(sourceKey, params))), guardedSourceKey);
+                    () -> runtime.proxy(sourceKey, params)), guardedSourceKey + "/proxy"), guardedSourceKey);
         } catch (Throwable error) {
             Log.e(TAG, "Spider GET proxy failed", error);
             return error(Response.Status.INTERNAL_ERROR, safeMessage(error));

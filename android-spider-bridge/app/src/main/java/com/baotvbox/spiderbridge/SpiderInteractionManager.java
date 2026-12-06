@@ -28,7 +28,7 @@ final class SpiderInteractionManager {
     private static final Object ACTION_PENDING = new Object();
     private static final int MAX_SCREENSHOT_BYTES = 2 * 1024 * 1024;
     private static final int MAX_TEXT_LENGTH = 4_096;
-    private static final long COMMAND_TIMEOUT_MS = 6_000L;
+    private static final long COMMAND_TIMEOUT_MS = 20_000L;
     private static final long INTERACTION_ACTIVITY_TIMEOUT_MS = 4_000L;
     private static final long SESSION_IDLE_TIMEOUT_MS = 10L * 60L * 1_000L;
     private static final int INTERACTION_SCREEN_ATTEMPTS = 40;
@@ -362,10 +362,14 @@ final class SpiderInteractionManager {
         writeAtomic(command, line.getBytes(StandardCharsets.UTF_8));
 
         File result = new File(controlDirectory, "result-" + requestId);
-        long deadline = System.currentTimeMillis() + COMMAND_TIMEOUT_MS;
+        long startedAt = System.currentTimeMillis();
+        long deadline = startedAt + COMMAND_TIMEOUT_MS;
         while (!result.isFile() && System.currentTimeMillis() < deadline) Thread.sleep(50L);
         try {
-            if (!result.isFile()) throw new IllegalStateException("Android 登录控制器响应超时");
+            if (!result.isFile()) {
+                throw new IllegalStateException("Android 登录控制器响应超时（操作=" + operation
+                        + "，已等待 " + (System.currentTimeMillis() - startedAt) + " 毫秒）");
+            }
             byte[] bytes = readSmallFile(result, 512);
             String value = new String(bytes, StandardCharsets.UTF_8).trim();
             if (!"ok".equals(value)) {

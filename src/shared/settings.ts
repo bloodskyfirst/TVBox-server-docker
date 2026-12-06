@@ -103,6 +103,12 @@ export interface SubscriptionProbeNotice {
 export const DEFAULT_SUBSCRIPTION_ID = "default";
 export const DEFAULT_SUBSCRIPTION_NAME = "默认订阅";
 
+const BUILT_IN_BOX_FAN_SINGLE_URL = "https://盒子迷.top/禁止贩卖";
+const BUILT_IN_BOX_FAN_LIVE_URL = "https://盒子迷.top/ZB";
+const BUILT_IN_NOIMANK_WAREHOUSE_URL = "https://gh-proxy.com/https://raw.githubusercontent.com/noimank/tvbox/master/tvboxmuti.json";
+const BUILT_IN_NOIMANK_FONGMI_URL = "https://gh-proxy.com/raw.githubusercontent.com//gaotianliuyun/gao/master/0827.json";
+const BUILT_IN_NOIMANK_GAO_JS_URL = "https://gh-proxy.com/raw.githubusercontent.com/gaotianliuyun/gao/master/js.json";
+
 export const DEFAULT_TV_UI_PREFERENCES: TvUiPreferences = {
   coverFit: "cover",
   fontScalePercent: {
@@ -292,6 +298,63 @@ export function createDefaultSubscription(input: { kind?: SubscriptionKind; type
     type: input.type ?? "tvbox2",
     url: input.url
   };
+}
+
+export function createBuiltInSubscriptions(): Subscription[] {
+  return [
+    {
+      enabled: true,
+      healthStatus: "unknown",
+      id: "builtin-box-fan-single",
+      kind: "single",
+      lastSyncAt: "",
+      name: "盒子迷 · 单仓",
+      type: "tvbox2",
+      url: normalizeSubscriptionUrl(BUILT_IN_BOX_FAN_SINGLE_URL)
+    },
+    {
+      enabled: true,
+      healthStatus: "unknown",
+      id: "builtin-noimank-warehouse",
+      kind: "warehouse",
+      lastSyncAt: "",
+      name: "Noimank · 多仓",
+      type: "tvbox2",
+      url: BUILT_IN_NOIMANK_WAREHOUSE_URL
+    },
+    {
+      enabled: true,
+      healthStatus: "unknown",
+      id: "builtin-noimank-fongmi",
+      kind: "single",
+      lastSyncAt: "",
+      name: "FongMI 线路",
+      parentId: "builtin-noimank-warehouse",
+      type: "tvbox2",
+      url: BUILT_IN_NOIMANK_FONGMI_URL
+    },
+    {
+      enabled: true,
+      healthStatus: "unknown",
+      id: "builtin-noimank-gao-js",
+      kind: "single",
+      lastSyncAt: "",
+      name: "高天流云 JS",
+      parentId: "builtin-noimank-warehouse",
+      type: "tvbox2",
+      url: BUILT_IN_NOIMANK_GAO_JS_URL
+    },
+    {
+      enabled: true,
+      healthStatus: "unknown",
+      id: "builtin-box-fan-live",
+      kind: "live",
+      lastSyncAt: "",
+      name: "盒子迷 · 直播",
+      type: "tvbox2",
+      url: normalizeSubscriptionUrl(BUILT_IN_BOX_FAN_LIVE_URL)
+    }
+  ];
 }
 
 export function normalizeSubscriptions(input: unknown, fallback: { legacyType?: SubscriptionType; legacyUrl?: string } = {}): Subscription[] {

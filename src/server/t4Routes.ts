@@ -34,17 +34,27 @@ import {
  * 播放解析一律返回 parse:0——嗅探必须在服务端完成，LG 的 sniffPage 只认苹果CMS player_aaaa={}。
  */
 
+/**
+ * LG-TVbox 的 Http.get 默认超时 15000ms（app/js/http.js DEFAULT_TIMEOUT），
+ * 服务端任何超过 ~12 秒的响应在电视上都会直接表现为“接口超时”，
+ * 所以此处的时间预算以“必须小于 15 秒”为硬约束，而不是以“链路能跑完”为目标。
+ */
+const T4_CLIENT_TIMEOUT_BUDGET_MS = 12_000;
 /** Spider 调用统一 10 秒超时，防止个别慢站拖死事件循环。 */
 const T4_SPIDER_TIMEOUT_MS = 10_000;
-/** 播放解析包含 HTML 探测与 yt-dlp 兜底，链路更长，单独放宽。 */
-const T4_PLAY_TIMEOUT_MS = 30_000;
+/** 播放解析包含 HTML 探测与 yt-dlp 兜底；仍须留出余量，超时由客户端换线路。 */
+const T4_PLAY_TIMEOUT_MS = T4_CLIENT_TIMEOUT_BUDGET_MS;
 /** 首页/分类列表内存缓存 TTL；播放地址严禁缓存（动态 Token/时间戳）。 */
 const T4_LIST_CACHE_TTL_MS = 15 * 60 * 1000;
 const T4_LIST_CACHE_MAX_ENTRIES = 256;
 /** 聚合站点单页最多并入的源数量与并发，避免一次首页请求打爆所有 Spider。 */
-const T4_AGGREGATE_HOME_SOURCE_LIMIT = 8;
+const T4_AGGREGATE_HOME_SOURCE_LIMIT = 6;
 const T4_AGGREGATE_SEARCH_SOURCE_LIMIT = 24;
 const T4_AGGREGATE_CONCURRENCY = 4;
+/** 聚合首页单项超时与总预算：超预算先返回已完成部分，绝不让 LG 硬超时。 */
+const T4_AGGREGATE_HOME_ITEM_TIMEOUT_MS = 3_500;
+const T4_AGGREGATE_HOME_BUDGET_MS = 8_500;
+const T4_AGGREGATE_HOME_CONCURRENCY = 4;
 
 interface CacheEntry<T> {
   expiresAt: number;
@@ -77,6 +87,23 @@ function withTimeout<T>(operation: (signal: AbortSignal) => Promise<T>, timeoutM
   const timer = setTimeout(() => controller.abort(new Error(message)), timeoutMs);
   timer.unref?.();
   return operation(controller.signal).finally(() => clearTimeout(timer));
+}
+
+/**
+ * 总预算到点即返回，但不取消在途任务：用于必须满足客户端硬超时的聚合场景，
+ * 先交付已完成的部分，剩下的继续在后台跑（下次缓存刷新时自然补齐）。
+ */
+function withDeadline(operation: Promise<unknown>, timeoutMs: number): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+  const deadline = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, timeoutMs);
+    timer.unref?.();
+  });
+  return Promise.race([operation.then(() => undefined, () => undefined), deadline]).finally(() => {
+    if (timer) {
+      clearTimeout(timer);
+    }
+  });
 }
 
 async function mapWithConcurrency<T, R>(items: T[], limit: number, worker: (item: T) => Promise<R>): Promise<R[]> {
@@ -254,20 +281,24 @@ export function registerT4Routes(options: T4RouteOptions): void {
           return await listCache.get<T4HomeResponse>(`home:${siteKey}`, async () => {
             const entries = (await aggregateSources(request, reply, false)).slice(0, T4_AGGREGATE_HOME_SOURCE_LIMIT);
             const home: T4HomeResponse = { class: [], list: [], page: 1, pagecount: 1 };
-            const groups = await mapWithConcurrency(entries, T4_AGGREGATE_CONCURRENCY, async (entry) => {
+            // 先完成后先入池：预算到点时 async 任务仍在跑，但数组里已有可用的部分结果。
+            const groups: Array<{ entry: AggregateSourceEntry; categories: Awaited<ReturnType<SourceAdapter["listCategories"]>>; recommend?: MediaPage }> = [];
+            const loadGroups = mapWithConcurrency(entries, T4_AGGREGATE_HOME_CONCURRENCY, async (entry) => {
               try {
                 const categories = await withTimeout(
                   (signal) => entry.context.adapter.listCategories(entry.source.id, signal),
-                  T4_SPIDER_TIMEOUT_MS,
+                  T4_AGGREGATE_HOME_ITEM_TIMEOUT_MS,
                   "分类加载超时"
                 );
                 const first = categories.find((category) => category.id && category.name && !category.folder);
                 const recommend = first ? await listPage(entry.context.adapter, entry.source.id, first.id, 1, {}).catch(() => undefined) : undefined;
-                return { categories, entry, recommend };
+                groups.push({ categories, entry, recommend });
               } catch {
-                return { categories: [], entry, recommend: undefined };
+                groups.push({ categories: [], entry, recommend: undefined });
               }
             });
+            // LG 侧 15 秒硬超时：总预算到点就先出图，慢源下次缓存刷新再补齐。
+            await withDeadline(loadGroups, T4_AGGREGATE_HOME_BUDGET_MS);
             for (const group of groups) {
               for (const category of mediaCategoriesToT4Classes(group.categories)) {
                 home.class.push({

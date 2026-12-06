@@ -100,6 +100,8 @@ export interface RouteDependencies {
   appStore?: AppStore;
   diagnosticArchiveService?: DiagnosticArchiveService;
   disableSourceCatalogPrewarm?: boolean;
+  /** 关闭 Android Spider 冷启动预热；测试与离线环境可跳过。 */
+  disableAndroidSpiderWarmup?: boolean;
   drpyExecutor?: DrpyExecutor;
   indirectPlayResolver?: IndirectPlayResolver;
   liveTranscoder?: BrowserStreamTranscoderController;
