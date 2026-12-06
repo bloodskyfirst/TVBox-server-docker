@@ -1,6 +1,6 @@
 services:
   baotvbox-android-spider:
-    image: ccr.ccs.tencentyun.com/baotvbox/bao-tv-box-android-spider:latest
+    image: bloodskyfirst/tvbox-server-android-spider:latest
     container_name: bao-tv-box-android-spider
     restart: unless-stopped
     privileged: true

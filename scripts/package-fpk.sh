@@ -53,7 +53,7 @@ if [[ ! "$ANDROID_SPIDER_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   exit 1
 fi
 OUTPUT_NAME="${APP_NAME}_${VERSION}_all.fpk"
-DEFAULT_IMAGE_REPOSITORY="${IMAGE_REPOSITORY:-ccr.ccs.tencentyun.com/baotvbox/bao-tv-box}"
+DEFAULT_IMAGE_REPOSITORY="${IMAGE_REPOSITORY:-bloodskyfirst/tvbox-server}"
 APP_IMAGE="${IMAGE_TAG:-${DEFAULT_IMAGE_REPOSITORY}:${VERSION}}"
 LATEST_IMAGE="${LATEST_IMAGE_TAG:-${DEFAULT_IMAGE_REPOSITORY}:latest}"
 if [ -n "${ANDROID_IMAGE_REPOSITORY:-}" ]; then
@@ -61,7 +61,7 @@ if [ -n "${ANDROID_IMAGE_REPOSITORY:-}" ]; then
 elif [ -n "${IMAGE_REPOSITORY:-}" ]; then
   DEFAULT_ANDROID_IMAGE_REPOSITORY="${IMAGE_REPOSITORY}-android-spider"
 else
-  DEFAULT_ANDROID_IMAGE_REPOSITORY="ccr.ccs.tencentyun.com/baotvbox/bao-tv-box-android-spider"
+  DEFAULT_ANDROID_IMAGE_REPOSITORY="bloodskyfirst/tvbox-server-android-spider"
 fi
 ANDROID_IMAGE="${ANDROID_IMAGE_TAG:-${DEFAULT_ANDROID_IMAGE_REPOSITORY}:${ANDROID_SPIDER_VERSION}}"
 ANDROID_LATEST_IMAGE="${ANDROID_LATEST_IMAGE_TAG:-${DEFAULT_ANDROID_IMAGE_REPOSITORY}:latest}"

@@ -22,6 +22,7 @@ import type {
   WatchHistoryItem
 } from "../../shared/media";
 import {
+  createBuiltInSubscriptions,
   createDefaultSubscription,
   DEFAULT_SUBSCRIPTION_ID,
   DEFAULT_SUBSCRIPTION_NAME,
@@ -1329,6 +1330,7 @@ export class SqliteAppStore {
           : { ...base, id: `${DEFAULT_SUBSCRIPTION_ID}-${index + 1}`, name: `${DEFAULT_SUBSCRIPTION_NAME} ${index + 1}` }
       );
     }
+    subscriptions.push(...createBuiltInSubscriptions());
     const primarySubscription = readPrimarySubscription(subscriptions);
     // 只在 settings 表首次创建后执行：安装时填写的地址按顺序写入；已有数据库或用户主动清空后都不能再次注入。
     this.writeSettingsTransaction(() => {

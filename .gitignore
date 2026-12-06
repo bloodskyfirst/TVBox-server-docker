@@ -1,0 +1,14 @@
+node_modules/
+.DS_Store
+.codegraph/
+dist/
+dist-fpk/
+coverage/
+.env
+.env.*
+!.env.example
+.docker-login.local
+.superpowers/
+data/
+*.log
+*.tsbuildinfo

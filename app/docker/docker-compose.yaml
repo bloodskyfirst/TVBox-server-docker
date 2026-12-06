@@ -5,7 +5,7 @@ include:
 
 services:
   baotvbox:
-    image: ccr.ccs.tencentyun.com/baotvbox/bao-tv-box:latest
+    image: bloodskyfirst/tvbox-server:latest
     container_name: bao-tv-box
     restart: unless-stopped
     environment:
@@ -43,7 +43,7 @@ services:
       - "${wizard_baotvbox_host_port:-8088}:8088"
 
   baotvbox-drpy:
-    image: ccr.ccs.tencentyun.com/baotvbox/bao-tv-box:latest
+    image: bloodskyfirst/tvbox-server:latest
     container_name: bao-tv-box-drpy
     restart: unless-stopped
     command: ["./scripts/container-log-wrapper.sh", "drpy", "node", "dist/drpy/index.js"]
@@ -71,7 +71,7 @@ services:
     pids_limit: 64
 
   baotvbox-drpy-egress:
-    image: ccr.ccs.tencentyun.com/baotvbox/bao-tv-box:latest
+    image: bloodskyfirst/tvbox-server:latest
     container_name: bao-tv-box-drpy-egress
     restart: unless-stopped
     command: ["./scripts/container-log-wrapper.sh", "egress", "node", "dist/drpy/egressProxy.js"]

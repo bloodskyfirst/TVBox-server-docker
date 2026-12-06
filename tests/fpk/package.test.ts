@@ -164,7 +164,7 @@ describe("FPK packaging assets", () => {
     expect(manifest).toContain("checkport             = false");
   });
 
-  it("uses the versioned public Tencent registry image by default", () => {
+  it("uses the versioned public Docker Hub image by default", () => {
     const tempDir = mkdtempSync(join(tmpdir(), "baotvbox-fpk-"));
     const fnpackLog = join(tempDir, "fnpack.log");
     const fakeFnpack = join(tempDir, "fnpack");
@@ -188,9 +188,9 @@ describe("FPK packaging assets", () => {
     const stagedLifecycleLogger = join(buildDir, "stage/bao-tv-box/cmd/lifecycle_logging");
     const stagedFrontendEntry = join(buildDir, "stage/bao-tv-box/app/frontend/index.html");
     const packageScript = readFileSync(join(rootDir, "scripts/package-fpk.sh"), "utf8");
-    expect(stagedCompose).toContain(`image: ccr.ccs.tencentyun.com/baotvbox/bao-tv-box:${readAppVersion()}`);
+    expect(stagedCompose).toContain(`image: bloodskyfirst/tvbox-server:${readAppVersion()}`);
     expect(stagedCompose).toContain("- ../frontend:/app/dist/public:ro");
-    expect(stagedAndroidCompose).toContain(`image: ccr.ccs.tencentyun.com/baotvbox/bao-tv-box-android-spider:${readAndroidSpiderVersion()}`);
+    expect(stagedAndroidCompose).toContain(`image: bloodskyfirst/tvbox-server-android-spider:${readAndroidSpiderVersion()}`);
     expect(existsSync(stagedFrontendEntry)).toBe(true);
     expect(readFileSync(stagedFrontendEntry, "utf8")).toContain('<div id="root"></div>');
     expect(packageScript).toContain("npm run build");
@@ -235,8 +235,8 @@ describe("FPK packaging assets", () => {
     expect(buildInfo).toContain(`android_version=${readAndroidSpiderVersion()}`);
     expect(buildInfo).toContain("commit=0123456789abcdef");
     expect(buildInfo).toContain("dirty=false");
-    expect(buildInfo).toContain(`image=ccr.ccs.tencentyun.com/baotvbox/bao-tv-box:${readAppVersion()}`);
-    expect(buildInfo).toContain(`android_image=ccr.ccs.tencentyun.com/baotvbox/bao-tv-box-android-spider:${readAndroidSpiderVersion()}`);
+    expect(buildInfo).toContain(`image=bloodskyfirst/tvbox-server:${readAppVersion()}`);
+    expect(buildInfo).toContain(`android_image=bloodskyfirst/tvbox-server-android-spider:${readAndroidSpiderVersion()}`);
   });
 
   it("marks every install and configuration field as required or optional", () => {
@@ -597,16 +597,16 @@ describe("FPK packaging assets", () => {
     const stagedCompose = readFileSync(join(buildDir, "stage/bao-tv-box/app/docker/docker-compose.yaml"), "utf8");
     const stagedAndroidCompose = readFileSync(join(buildDir, "stage/bao-tv-box/app/docker/docker-compose.android-1.yaml"), "utf8");
     expect(dockerLogText).toContain(
-      `buildx build -f ${join(rootDir, "Dockerfile")} -t ccr.ccs.tencentyun.com/baotvbox/bao-tv-box:${readAppVersion()} -t ccr.ccs.tencentyun.com/baotvbox/bao-tv-box:latest --provenance=false --output=type=registry,oci-mediatypes=false --platform linux/amd64,linux/arm64`
+      `buildx build -f ${join(rootDir, "Dockerfile")} -t bloodskyfirst/tvbox-server:${readAppVersion()} -t bloodskyfirst/tvbox-server:latest --provenance=false --output=type=registry,oci-mediatypes=false --platform linux/amd64,linux/arm64`
     );
     expect(dockerLogText).toContain(
-      `buildx build -f ${join(rootDir, "Dockerfile.android-spider")} -t ccr.ccs.tencentyun.com/baotvbox/bao-tv-box-android-spider:${readAndroidSpiderVersion()} -t ccr.ccs.tencentyun.com/baotvbox/bao-tv-box-android-spider:latest --provenance=false --output=type=registry,oci-mediatypes=false --platform linux/amd64,linux/arm64`
+      `buildx build -f ${join(rootDir, "Dockerfile.android-spider")} -t bloodskyfirst/tvbox-server-android-spider:${readAndroidSpiderVersion()} -t bloodskyfirst/tvbox-server-android-spider:latest --provenance=false --output=type=registry,oci-mediatypes=false --platform linux/amd64,linux/arm64`
     );
     expect(dockerLogText).toContain(`--label org.opencontainers.image.version=${readAppVersion()}`);
     expect(dockerLogText).toContain(`--label org.opencontainers.image.version=${readAndroidSpiderVersion()}`);
     expect(dockerLogText).toContain("--label org.opencontainers.image.revision=");
-    expect(stagedCompose).toContain(`image: ccr.ccs.tencentyun.com/baotvbox/bao-tv-box:${readAppVersion()}`);
-    expect(stagedAndroidCompose).toContain(`image: ccr.ccs.tencentyun.com/baotvbox/bao-tv-box-android-spider:${readAndroidSpiderVersion()}`);
+    expect(stagedCompose).toContain(`image: bloodskyfirst/tvbox-server:${readAppVersion()}`);
+    expect(stagedAndroidCompose).toContain(`image: bloodskyfirst/tvbox-server-android-spider:${readAndroidSpiderVersion()}`);
   });
 
   it("uses the pinned runtime base for fast release image builds", () => {

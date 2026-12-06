@@ -2749,6 +2749,38 @@ describe("server routes", () => {
     await app.close();
   });
 
+  it("reuses the cached play resolution for a repeated request", async () => {
+    const { app, dependencies } = await createServer();
+    const payload = { sourceId: "demo", playUrl: "https://page.example/1", playFrom: "线路一" };
+
+    const first = await app.inject({ method: "POST", url: "/api/player/resolve", payload });
+    const second = await app.inject({ method: "POST", url: "/api/player/resolve", payload });
+
+    expect(first.statusCode).toBe(200);
+    expect(first.headers["x-baotvbox-resolve-cache"]).toBe("miss");
+    expect(second.statusCode).toBe(200);
+    expect(second.headers["x-baotvbox-resolve-cache"]).toBe("hit");
+    expect(JSON.parse(second.body)).toEqual(JSON.parse(first.body));
+    // 命中缓存时不再重复执行源解析，也不再重复累计成功统计。
+    expect(dependencies.adapter.resolvePlay).toHaveBeenCalledTimes(1);
+    expect(dependencies.appStore.recordSourceResolveResult).toHaveBeenCalledTimes(1);
+    await app.close();
+  });
+
+  it("does not cache failed play resolutions", async () => {
+    const { app, dependencies } = await createServer();
+    dependencies.adapter.resolvePlay.mockRejectedValueOnce(new Error("源返回空播放地址"));
+    const payload = { sourceId: "demo", playUrl: "https://page.example/1", playFrom: "线路一" };
+
+    const first = await app.inject({ method: "POST", url: "/api/player/resolve", payload });
+    const second = await app.inject({ method: "POST", url: "/api/player/resolve", payload });
+
+    expect(first.statusCode).toBe(500);
+    expect(second.statusCode).toBe(200);
+    expect(dependencies.adapter.resolvePlay).toHaveBeenCalledTimes(2);
+    await app.close();
+  });
+
   it("rewrites and executes DRPY local proxy URLs through the BaoTvBox route", async () => {
     const { app, dependencies } = await createServer();
     dependencies.adapter.resolvePlay.mockResolvedValueOnce({

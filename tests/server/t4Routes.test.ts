@@ -17,6 +17,7 @@ import {
   isLgDirectMediaUrl,
   mediaDetailToT4Vod,
   mediaPageToT4List,
+  normalizeT4EpisodeValue,
   normalizeT4MediaUrl,
   playRequiresStreamProxy,
   readStreamProxyHeaders
@@ -142,6 +143,29 @@ describe("t4Adapter 协议转换", () => {
     expect(vod.vod_play_url).toBe("第01集$https://play.example/1.m3u8#第02集$https://play.example/2.m3u8$$$第01集$https://other.example/1.mp4");
     expect(vod.vod_actor).toBe("演员甲");
     expect(vod.vod_pic).toBe("https://img.example/a.jpg");
+  });
+
+  it("剧集令牌（hg1dm:/pgc@）原样保留，只剔除电视端无解协议", () => {
+    expect(normalizeT4EpisodeValue("hg1dm:eyJzZXJpZXNfaWQiOiI3NzEwIn0=")).toBe("hg1dm:eyJzZXJpZXNfaWQiOiI3NzEwIn0=");
+    expect(normalizeT4EpisodeValue("pgc@323085+540491915+184593713+80")).toBe("pgc@323085+540491915+184593713+80");
+    expect(normalizeT4EpisodeValue("  https://x/a.m3u8#t=1  ")).toBe("https://x/a.m3u8#t=1");
+    expect(normalizeT4EpisodeValue("magnet:?xt=urn:btih:abc")).toBeUndefined();
+    expect(normalizeT4EpisodeValue("p2p://abc")).toBeUndefined();
+    expect(normalizeT4EpisodeValue("thunder://abc")).toBeUndefined();
+    expect(normalizeT4EpisodeValue("   ")).toBeUndefined();
+    // 令牌里混入分隔符会拆坏整条线路，必须丢弃而不是原样写入。
+    expect(normalizeT4EpisodeValue("hg1dm:bad#token")).toBeUndefined();
+  });
+
+  it("详情含自定义令牌时不再产生空播放串", () => {
+    const detail = createDetail();
+    detail.episodes = [
+      { id: "e1", mediaId: "vod-1", title: "第01集", playUrl: "hg1dm:eyJzZXJpZXNfaWQiOiI3NzEwIn0=", playFrom: "线路一" },
+      { id: "e2", mediaId: "vod-1", title: "第02集", playUrl: "hg1dm:eyJzZXJpZXNfaWQiOiI3NzExIn0=", playFrom: "线路一" }
+    ];
+    const vod = mediaDetailToT4Vod(detail);
+    expect(vod.vod_play_from).toBe("线路一");
+    expect(vod.vod_play_url).toBe("第01集$hg1dm:eyJzZXJpZXNfaWQiOiI3NzEwIn0=#第02集$hg1dm:eyJzZXJpZXNfaWQiOiI3NzExIn0=");
   });
 
   it("分页缺 pagecount 时按本页非空推导下一页", () => {

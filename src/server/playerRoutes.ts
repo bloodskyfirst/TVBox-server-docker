@@ -2,14 +2,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { createReadStream } from "node:fs";
 import { stat } from "node:fs/promises";
 import { Readable } from "node:stream";
-import type {
-  BrowserPlaybackType,
-  LiveChannel,
-  ResolvedPlay,
-  SourceCapabilities,
-  SourcePreference,
-  SourceResolveResultInput
-} from "../shared/media";
+import type { BrowserPlaybackType, LiveChannel, ResolvedPlay, SourceCapabilities, SourcePreference, SourceResolveResultInput } from "../shared/media";
 import { resolvePlaybackExecutionPlan } from "../shared/playbackPolicy";
 import type { AppSettings } from "../shared/settings";
 import { isSupportedLiveInputUrl } from "./liveInput";
@@ -19,6 +12,7 @@ import { classifyPlaybackError, redactPlaybackError } from "./playbackError";
 import { fetchPlaybackResource } from "./playbackFetch";
 import { resolveSourcePlayWithFallback, type IndirectPlayResolver } from "./indirectPlayResolver";
 import { registerPlayerControlRoutes } from "./playerControlRoutes";
+import { createPlayResolveCacheFromEnv, type PlayResolveCache } from "./playResolveCache";
 import {
   buildProxyPlaylistUrl,
   cleanupBrowserProxySessions,
@@ -73,6 +67,8 @@ interface RegisterPlayerRoutesOptions {
   ipcSocket: string;
   player: PlayerController;
   port: number;
+  /** 播放地址解析缓存；默认按环境变量创建，每个应用实例独立一份。 */
+  playResolveCache?: PlayResolveCache;
   recordSourceResolveResult?(input: SourceResolveResultInput): Promise<SourcePreference>;
   readEffectiveSettings(): Promise<AppSettings>;
   state: PlayerRouteState;
@@ -178,6 +174,9 @@ function hlsUpstreamError(status: number, contentType: string, body: string): { 
 
 export function registerPlayerRoutes(options: RegisterPlayerRoutesOptions): void {
   const { app, browserStreamTranscoder, player, port, state } = options;
+  // 每个应用实例独占一份缓存：同一部剧重复点击直接复用上次成功结果，
+  // 避开 Android Spider 源 11~15 秒解析耗时与客户端 15 秒超时的冲突。
+  const playResolveCache = options.playResolveCache ?? createPlayResolveCacheFromEnv();
 
   app.post<{ Body: { intent?: unknown } }>("/api/player/playback-plan", async (request, reply) => {
     const intent = readPlaybackIntent(request.body?.intent);
@@ -435,26 +434,36 @@ export function registerPlayerRoutes(options: RegisterPlayerRoutesOptions): void
     }
 
     try {
-      const resolved = normalizeResolvedSourceProxy(
-        await resolveSourcePlayWithFallback(
-          adapter,
-          {
-            sourceId,
-            playUrl,
-            playFrom: playFrom || undefined
-          },
-          options.indirectPlayResolver
-        ),
-        sourceId,
-        subscriptionId
+      const cacheInput = { subscriptionId, sourceId, playFrom: playFrom || undefined, playUrl };
+      const outcome = await playResolveCache.resolve(cacheInput, async () =>
+        normalizeResolvedSourceProxy(
+          await resolveSourcePlayWithFallback(
+            adapter,
+            {
+              sourceId,
+              playUrl,
+              playFrom: playFrom || undefined
+            },
+            options.indirectPlayResolver
+          ),
+          sourceId,
+          subscriptionId
+        )
       );
+      // 只用响应头标记命中情况，避免给客户端响应体增加字段破坏既有断言。
+      reply.header("x-baotvbox-resolve-cache", outcome.cached ? "hit" : outcome.shared ? "shared" : "miss");
+      if (outcome.cached) {
+        return {
+          resolved: outcome.value
+        };
+      }
       await options.recordSourceResolveResult?.({
         subscriptionId,
         sourceId,
         succeeded: true
       });
       return {
-        resolved
+        resolved: outcome.value
       };
     } catch (error: unknown) {
       const rawDetail = readErrorMessage(error, "播放地址解析失败");
