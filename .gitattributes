@@ -1,0 +1,21 @@
+# 强制 shell 脚本使用 LF 换行符，避免 Windows 检出 CRLF 导致 Linux 容器内执行报错
+*.sh text eol=lf
+*.mjs text eol=lf
+*.js text eol=lf
+*.ts text eol=lf
+*.tsx text eol=lf
+# gradlew 没有扩展名，必须单独声明：Windows 检出时一旦被加上 CRLF，容器内会报
+# "./gradlew: not found"（shebang 变成 #!/bin/sh\r，找不到解释器）。
+android-spider-bridge/gradlew text eol=lf
+android-spider-bridge/VERSION text eol=lf
+android-spider-bridge/.gitignore text eol=lf
+*.jar binary
+*.gradle text eol=lf
+*.properties text eol=lf
+*.java text eol=lf
+*.xml text eol=lf
+*.c text eol=lf
+*.h text eol=lf
+*.mk text eol=lf
+*.rc text eol=lf
+*.bat text eol=crlf

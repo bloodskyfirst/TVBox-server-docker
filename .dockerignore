@@ -1,0 +1,17 @@
+.git
+.codegraph
+.gitignore
+node_modules
+dist
+dist-fpk
+coverage
+.DS_Store
+*.log
+npm-debug.log*
+data
+.env
+.env.*
+.docker-login.local
+android-spider-bridge/.gradle
+android-spider-bridge/app/build
+android-spider-bridge/local.properties

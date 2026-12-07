@@ -1,0 +1,64 @@
+[
+  {
+    "stepTitle": "订阅配置",
+    "items": [
+      {
+        "type": "tips",
+        "helpText": "初始订阅全部为选填，不预置任何第三方源。支持一次填写多个地址，用英文逗号分隔，例如 https://example.com/tv.json, https://example.com/live.json；也可以填写 OmniBox 里复制出来的完整 TVBox2 单仓地址。留空则首次启动后没有任何订阅，可在 BaoTvBox 设置页按单仓、多仓、直播分别添加或修改。飞牛安装向导只保存地址，不会在这里联网识别源；应用内添加、保存或测试订阅时才会检测 csp_* + JAR，并提示 Android Spider 的资源开销和风险。第三方地址可能调整或失效。"
+      },
+      {
+        "type": "text",
+        "field": "wizard_subscription_url",
+        "label": "初始订阅地址（选填）",
+        "placeholder": "https://example.com/tv.json, https://example.com/live.json"
+      }
+    ]
+  },
+  {
+    "stepTitle": "Android Spider 兼容",
+    "items": [
+      {
+        "type": "tips",
+        "helpText": "Android Spider 仅用于 csp_* + JAR；例如 http://www.饭太硬.com/tv 要完整解析影视源时必须开启 Android Spider，普通 CMS、DRPY 和直播源不需要。默认关闭，仅建议能核验来源并承担风险的高级用户开启：第三方 JAR 可经受控出口联网执行，ReDroid 使用特权模式，网络隔离和 MD5 不能证明代码安全；Android 直连内网会被阻止，不影响 BaoTvBox 主服务访问 OmniBox。x86_64 需下载约 0.9 GB、解压后约占 2.2 GB，并包含第三方 Houdini；arm64 需下载约 0.6 GB、解压后约占 1.5 GB；建议至少预留 1.5 GB 内存。安装时开启会直接编排；安装后再开启，或重复安装同版本测试包但仍看到旧界面时，请到飞牛 Docker → 项目管理 → bao-tv-box 执行“停止 → 构建”。构建完成后项目会自动启动，不要删除项目或数据。"
+      },
+      {
+        "type": "radio",
+        "field": "wizard_android_spider_enabled",
+        "label": "启用 Android Spider（选填）",
+        "initValue": "0",
+        "options": [
+          {
+            "label": "关闭（推荐）",
+            "value": "0"
+          },
+          {
+            "label": "开启（高风险，仅建议高级用户）",
+            "value": "1"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "stepTitle": "访问端口",
+    "items": [
+      {
+        "type": "tips",
+        "helpText": "必填项已预填 8088，只修改宿主机访问端口；容器内部服务仍固定使用 8088。"
+      },
+      {
+        "type": "text",
+        "field": "wizard_baotvbox_host_port",
+        "label": "宿主机访问端口（必填）",
+        "initValue": "8088",
+        "placeholder": "8088",
+        "rules": [
+          {
+            "required": true,
+            "message": "请输入宿主机访问端口"
+          }
+        ]
+      }
+    ]
+  }
+]

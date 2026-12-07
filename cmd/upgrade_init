@@ -1,0 +1,12 @@
+#!/bin/bash
+set -Eeuo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck disable=SC1091
+source "${script_dir}/lifecycle_logging"
+export BAOTVBOX_LIFECYCLE_ACTION=upgrade
+trap 'baotvbox_lifecycle_fail "$BAOTVBOX_LIFECYCLE_ACTION" init "$?" "$LINENO" "$BASH_COMMAND"' ERR
+
+# fnOS 会在新版本 app.tgz 解包和目标目录替换前调用 upgrade_init；硬件探测留到文件就绪后的回调。
+baotvbox_lifecycle_begin upgrade init
+baotvbox_lifecycle_complete upgrade init "等待 fnOS 部署新版本文件"

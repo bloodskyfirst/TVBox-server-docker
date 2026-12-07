@@ -1,0 +1,21 @@
+ARG RUNTIME_BASE_IMAGE
+FROM ${RUNTIME_BASE_IMAGE}
+
+WORKDIR /app
+
+# 遥控监听工具在快速发版层补齐，避免旧运行时基座缺少本版本新增能力；音频兜底转码复用基座已有的 FFmpeg。
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends evtest v4l-utils \
+  && rm -rf /var/lib/apt/lists/*
+
+# 运行时基础镜像已包含其余分架构系统包和 node_modules；发版覆盖本版本相关文件。
+# 纯 API 网关：不再打包 mpv 配置与 Weston/Chromium 显示会话脚本。
+COPY package*.json ./
+COPY dist ./dist
+COPY assets/audio ./assets/audio
+COPY config/yt-dlp.conf /etc/yt-dlp.conf
+COPY --chmod=755 scripts/container-entrypoint.sh ./scripts/container-entrypoint.sh
+COPY --chmod=755 scripts/container-log-wrapper.sh ./scripts/container-log-wrapper.sh
+
+EXPOSE 8088
+CMD ["./scripts/container-entrypoint.sh"]

@@ -1,0 +1,82 @@
+#!/bin/bash
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck disable=SC1091
+source "${script_dir}/lifecycle_logging"
+
+report_hardware_status() {
+  local app_dest="${TRIM_APPDEST:-}"
+
+  # 旧版本或非标准测试布局没有探测器时保持兼容；新版本每次启动都重扫内核当前暴露的设备。
+  if [ -z "$app_dest" ] || [ ! -x "${app_dest}/docker/generate-hardware-compose.sh" ]; then
+    return 0
+  fi
+
+  "${script_dir}/prepare_hardware_compose"
+}
+
+read_host_port() {
+  local port="${wizard_baotvbox_host_port:-${BAOTVBOX_HOST_PORT:-${BAOTVBOX_PORT:-8088}}}"
+
+  case "$port" in
+    '' | *[!0-9]*)
+      printf '8088'
+      return
+      ;;
+  esac
+  if [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
+    printf '8088'
+    return
+  fi
+  printf '%s' "$port"
+}
+
+health_check() {
+  port="$(read_host_port)"
+  health_url="http://127.0.0.1:${port}/api/health"
+
+  # 运行态由应用 HTTP 健康检查确认，避免包用户直接访问 docker.sock。
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsS --max-time 2 "$health_url" >/dev/null
+    return $?
+  fi
+
+  if command -v wget >/dev/null 2>&1; then
+    wget -q -T 2 -O /dev/null "$health_url" >/dev/null 2>&1
+    return $?
+  fi
+
+  timeout 2 bash -c "</dev/tcp/127.0.0.1/${port}" >/dev/null 2>&1
+}
+
+case "$1" in
+  start)
+    # Docker 项目由飞牛 App Center 按 config/resource 统一编排；这里只校验通用 Compose 并记录宿主机探测结果。
+    export BAOTVBOX_LIFECYCLE_ACTION=start
+    baotvbox_lifecycle_begin start start
+    report_hardware_status
+    start_status="$?"
+    if [ "$start_status" -ne 0 ]; then
+      baotvbox_lifecycle_fail start start "$start_status" "$LINENO" "report_hardware_status"
+    fi
+    baotvbox_lifecycle_complete start start "已完成启动前校验，等待 fnOS 启动 Docker 项目"
+    exit 0
+    ;;
+  stop)
+    # Docker 项目由飞牛 App Center 统一停止，避免包用户直接调用 docker 触发权限失败。
+    baotvbox_lifecycle_begin stop stop
+    baotvbox_lifecycle_complete stop stop "已将容器停止交由 fnOS 编排"
+    exit 0
+    ;;
+  status)
+    if health_check; then
+      exit 0
+    fi
+    baotvbox_lifecycle_log health "健康检查失败：${health_url}; 端口=${port}; 建议继续查看 container:main、container:drpy、container:egress、container:android 日志"
+    exit 3
+    ;;
+  *)
+    baotvbox_lifecycle_log main "不支持的生命周期命令：${1:-<空>}"
+    exit 1
+    ;;
+esac

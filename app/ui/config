@@ -1,0 +1,17 @@
+{
+  ".url": {
+    "bao-tv-box.Application": {
+      "title": "BaoTvBox",
+      "icon": "images/icon_{0}.png",
+      "type": "iframe",
+      "protocol": "http",
+      "port": "${wizard_baotvbox_host_port}",
+      "url": "/?surface=console",
+      "allUsers": false,
+      "control": {
+        "accessPerm": "readonly",
+        "fullUrlPerm": "readonly"
+      }
+    }
+  }
+}

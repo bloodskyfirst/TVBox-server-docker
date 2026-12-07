@@ -1,0 +1,20 @@
+{
+  "sites": [
+    {
+      "key": "demo",
+      "name": "演示源",
+      "type": 1,
+      "api": "https://example.test/api.php",
+      "searchable": 1,
+      "quickSearch": 1,
+      "filterable": 1
+    },
+    {
+      "key": "script-source",
+      "name": "脚本源",
+      "type": 3,
+      "api": "csp_Demo",
+      "searchable": 1
+    }
+  ]
+}
