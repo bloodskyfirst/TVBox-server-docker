@@ -8,6 +8,7 @@ import type { SourceAdapter } from "../../src/server/sourceAdapterRegistry";
 import { registerT4Routes } from "../../src/server/t4Routes";
 import { registerStreamRoutes } from "../../src/server/streamRoutes";
 import {
+  buildSourceDisplayNames,
   buildStreamProxyUrl,
   decodeAggregatePlayUrl,
   decodeT4CompositeId,
@@ -93,7 +94,7 @@ function createMockAdapter(sourceId = "siteA"): MockAdapter {
 
 async function createT4App(adapter: MockAdapter, options: { aggregate?: boolean } = {}) {
   const app = Fastify({ logger: false });
-  const context: AdapterRequestContext = { adapter, cacheScope: "sub-1:http://sub", subscriptionId: "sub-1" };
+  const context: AdapterRequestContext = { adapter, cacheScope: "sub-1:http://sub", kind: "single", subscriptionId: "sub-1" };
   const indirectPlayResolver = vi.fn(async () => ({ parse: 0 as const, url: "https://sniffed.example/video.mp4" }));
   registerT4Routes({
     app,
@@ -204,7 +205,10 @@ describe("GET /t4/:siteKey 五类请求", () => {
     const response = await app.inject({ method: "GET", url: "/t4/siteA?filter=true" });
     expect(response.statusCode).toBe(200);
     const body = response.json();
-    expect(body.class).toEqual([{ type_id: "1", type_name: "电影" }, { type_id: "2", type_name: "剧集" }]);
+    expect(body.class).toEqual([
+      { type_id: "1", type_name: "电影" },
+      { type_id: "2", type_name: "剧集" }
+    ]);
     expect(body.list[0].vod_id).toBe("vod-1");
     expect(body.list[0].vod_name).toBe("测试影片");
     await app.close();
@@ -299,7 +303,7 @@ describe("GET /t4/:siteKey 五类请求", () => {
     const { app } = await createT4App(adapter);
     const response = await app.inject({ method: "GET", url: "/t4/siteA?flag=x&play=p2p%3A%2F%2Fabcdef" });
     expect(response.json().code).toBe(-1);
-    expect(JSON.stringify(response.json())).not.toContain("p2p://abcdef\"");
+    expect(JSON.stringify(response.json())).not.toContain('p2p://abcdef"');
     await app.close();
   });
 
@@ -320,18 +324,19 @@ describe("聚合站点 /t4/main 与订阅输出", () => {
     const response = await app.inject({ method: "GET", url: "/t4", headers: { host: "192.168.1.10:8088" } });
     const body = response.json();
     expect(body.sites).toHaveLength(1);
-    expect(body.sites[0]).toMatchObject({ key: "main", type: 4, searchable: 1, quickSearch: 1, filterable: 1 });
+    expect(body.sites[0]).toMatchObject({ key: "main", name: "server聚合", type: 4, searchable: 1, quickSearch: 1, filterable: 1 });
     expect(body.sites[0].api).toBe("http://192.168.1.10:8088/t4/main");
     await app.close();
   });
 
-  it("/t4/sites 附带每个内部源的独立 T4 站", async () => {
+  it("/t4/sites 附带每个内部源的独立 T4 站，且 siteKey 携带订阅 ID", async () => {
     const adapter = createMockAdapter();
     const { app } = await createT4App(adapter);
     const response = await app.inject({ method: "GET", url: "/t4/sites", headers: { host: "192.168.1.10:8088" } });
     const body = response.json();
     expect(body.sites).toHaveLength(2);
-    expect(body.sites[1].api).toBe("http://192.168.1.10:8088/t4/siteA");
+    expect(body.sites[1].key).toBe("siteA@sub-1");
+    expect(body.sites[1].api).toBe("http://192.168.1.10:8088/t4/siteA%40sub-1");
     await app.close();
   });
 
@@ -375,6 +380,90 @@ describe("聚合站点 /t4/main 与订阅输出", () => {
   });
 });
 
+describe("跨订阅聚合与重名消歧", () => {
+  /** 每个订阅用自己的 adapter，便于验证请求确实打到了对应订阅。 */
+  async function createMultiContextApp(specs: Array<{ subscriptionId: string; kind: AdapterRequestContext["kind"]; parentId?: string; sources: Source[] }>) {
+    const app = Fastify({ logger: false });
+    const contexts: AdapterRequestContext[] = specs.map((spec) => {
+      const adapter = createMockAdapter();
+      adapter.listSources.mockResolvedValue(spec.sources);
+      return {
+        adapter,
+        cacheScope: `${spec.subscriptionId}:http://${spec.subscriptionId}`,
+        kind: spec.kind,
+        parentId: spec.parentId,
+        subscriptionId: spec.subscriptionId
+      };
+    });
+    registerT4Routes({
+      app,
+      adapterContextForRequest: async (_request, _reply, subscriptionIdOverride?: string) =>
+        contexts.find((context) => context.subscriptionId === subscriptionIdOverride),
+      adapterContextsForSourceCatalog: async () => contexts,
+      indirectPlayResolver: vi.fn(async () => ({ parse: 0 as const, url: "https://sniffed.example/video.mp4" })),
+      port: 8088,
+      remoteHost: "192.168.1.10"
+    });
+    await app.ready();
+    return { app, contexts };
+  }
+
+  it("/t4/sites 跨订阅同名源生成不同 siteKey，并按订阅类型加标签", async () => {
+    const { app } = await createMultiContextApp([
+      { subscriptionId: "sub-a", kind: "single", sources: [createSource("csp_XiaoYi", "小易影视"), createSource("only-a", "独有源")] },
+      { subscriptionId: "sub-b-child", kind: "single", parentId: "sub-b", sources: [createSource("csp_XiaoYi", "小易影视")] }
+    ]);
+    const response = await app.inject({ method: "GET", url: "/t4/sites", headers: { host: "192.168.1.10:8088" } });
+    const sites = response.json().sites as Array<{ key: string; name: string; api: string }>;
+
+    expect(sites).toHaveLength(4);
+    // 同名源 key 必须不同，否则客户端本地去重会只剩一个。
+    expect(sites[1].key).toBe("csp_XiaoYi@sub-a");
+    expect(sites[2].key).toBe("only-a@sub-a");
+    expect(sites[3].key).toBe("csp_XiaoYi@sub-b-child");
+    // 单仓记「单」，多仓子仓记「多」，数字是各自订阅源列表里的序号。
+    expect(sites[1].name).toBe("小易影视 单1");
+    expect(sites[2].name).toBe("独有源");
+    expect(sites[3].name).toBe("小易影视 多1");
+    expect(sites[3].api).toBe("http://192.168.1.10:8088/t4/csp_XiaoYi%40sub-b-child");
+    await app.close();
+  });
+
+  it("独立站请求按 siteKey 里的订阅 ID 路由到对应订阅", async () => {
+    const { app, contexts } = await createMultiContextApp([
+      { subscriptionId: "sub-a", kind: "single", sources: [createSource("csp_XiaoYi", "小易影视")] },
+      { subscriptionId: "sub-b", kind: "single", sources: [createSource("csp_XiaoYi", "小易影视")] }
+    ]);
+    await app.inject({ method: "GET", url: "/t4/csp_XiaoYi%40sub-b?ac=detail&ids=vod-1" });
+    expect(contexts[0].adapter.getMediaDetail).not.toHaveBeenCalled();
+    expect(contexts[1].adapter.getMediaDetail).toHaveBeenCalledWith("csp_XiaoYi", "vod-1");
+    await app.close();
+  });
+
+  it("聚合首页分类名在重名时把标签放在末尾", async () => {
+    const { app } = await createMultiContextApp([
+      { subscriptionId: "sub-a", kind: "single", sources: [createSource("dup", "同名源")] },
+      { subscriptionId: "sub-b-child", kind: "single", parentId: "sub-b", sources: [createSource("dup", "同名源")] }
+    ]);
+    const response = await app.inject({ method: "GET", url: "/t4/main?filter=true" });
+    const names = (response.json().class as Array<{ type_name: string }>).map((entry) => entry.type_name);
+    expect(names).toContain("同名源·电影 单1");
+    expect(names).toContain("同名源·电影 多1");
+    await app.close();
+  });
+
+  it("buildSourceDisplayNames 只在重名时加标签且单仓/多仓可区分", () => {
+    const result = buildSourceDisplayNames([
+      { id: "a", name: "同名", subscriptionId: "sub-a", kind: "single", order: 2 },
+      { id: "b", name: "同名", subscriptionId: "sub-b-child", kind: "single", parentId: "sub-b", order: 5 },
+      { id: "c", name: "独名", subscriptionId: "sub-a", kind: "single", order: 1 }
+    ]);
+    expect(result[0]).toEqual({ displayName: "同名 单2", tag: "单2" });
+    expect(result[1]).toEqual({ displayName: "同名 多5", tag: "多5" });
+    expect(result[2]).toEqual({ displayName: "独名" });
+  });
+});
+
 describe("GET /stream 视频流反代", () => {
   async function createStreamApp(fetchImpl: typeof fetch) {
     const app = Fastify({ logger: false });
@@ -404,10 +493,9 @@ describe("GET /stream 视频流反代", () => {
     registerStreamRoutes({ app, port: 8088, remoteHost: "192.168.1.10" });
     const listenAddress = await app.listen({ host: "127.0.0.1", port: 0 });
     try {
-      const response = await fetch(
-        `${listenAddress}/stream?u=${encodeURIComponent(upstreamUrl)}&r=${encodeURIComponent("https://site.example/")}`,
-        { headers: { Range: "bytes=100-" } }
-      );
+      const response = await fetch(`${listenAddress}/stream?u=${encodeURIComponent(upstreamUrl)}&r=${encodeURIComponent("https://site.example/")}`, {
+        headers: { Range: "bytes=100-" }
+      });
       expect(response.status).toBe(206);
       expect(response.headers.get("content-range")).toBe("bytes 100-110/200");
       expect(response.headers.get("accept-ranges")).toBe("bytes");
@@ -424,9 +512,9 @@ describe("GET /stream 视频流反代", () => {
   });
 
   it("m3u8 清单内的分片地址被改写为继续走反代", async () => {
-    const playlist = "#EXTM3U\n#EXTINF:6,\nseg0.ts\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\nhttps://cdn.example/seg1.ts";
-    const fetchImpl = vi.fn(async () =>
-      new Response(playlist, { status: 200, headers: { "content-type": "application/vnd.apple.mpegurl" } })
+    const playlist = '#EXTM3U\n#EXTINF:6,\nseg0.ts\n#EXT-X-KEY:METHOD=AES-128,URI="key.bin"\nhttps://cdn.example/seg1.ts';
+    const fetchImpl = vi.fn(
+      async () => new Response(playlist, { status: 200, headers: { "content-type": "application/vnd.apple.mpegurl" } })
     ) as unknown as typeof fetch;
     const app = await createStreamApp(fetchImpl);
     const response = await app.inject({

@@ -21,6 +21,7 @@ import type {
   PlaybackPreferences,
   Subscription,
   SubscriptionHealthStatus,
+  SubscriptionKind,
   SubscriptionProbeNotice,
   SubscriptionConfigProfile,
   SubscriptionSourceTypeCounts,
@@ -118,6 +119,10 @@ export interface RouteDependencies {
 export interface AdapterRequestContext {
   adapter: SourceAdapter;
   cacheScope: string;
+  /** 订阅类型：多仓子仓为 single 且带 parentId，直播订阅为 live。 */
+  kind: SubscriptionKind;
+  /** 多仓展开出的子仓指向父多仓的 id；普通单仓没有该字段。 */
+  parentId?: string;
   subscriptionId: string;
 }
 

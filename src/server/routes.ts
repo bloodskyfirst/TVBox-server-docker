@@ -57,7 +57,7 @@ const WAREHOUSE_REQUIREMENT_PROBE_CONCURRENCY = 4;
 const WAREHOUSE_REQUIREMENT_PROBE_LIMIT = 24;
 const SOURCE_CATALOG_WARMUP_CONCURRENCY = 3;
 
-type SelectedSubscription = Pick<Subscription, "id" | "kind" | "type" | "url"> & { cacheable?: boolean };
+type SelectedSubscription = Pick<Subscription, "id" | "kind" | "parentId" | "type" | "url"> & { cacheable?: boolean };
 
 function signalError(signal: AbortSignal, fallbackMessage: string): Error {
   if (signal.reason instanceof Error) {
@@ -206,6 +206,7 @@ export async function registerRoutes(app: FastifyInstance, config: BaoTvBoxConfi
       return {
         id: primarySubscription.id,
         kind: primarySubscription.kind,
+        parentId: primarySubscription.parentId,
         type: primarySubscription.type,
         url: primarySubscription.url
       };
@@ -466,6 +467,7 @@ export async function registerRoutes(app: FastifyInstance, config: BaoTvBoxConfi
       return {
         id: subscription.id,
         kind: subscription.kind,
+        parentId: subscription.parentId,
         type: subscription.type,
         url: subscription.url
       };
@@ -475,7 +477,13 @@ export async function registerRoutes(app: FastifyInstance, config: BaoTvBoxConfi
   };
   const adapterContextFromSubscription = (subscription: SelectedSubscription, onInvalid?: () => void): AdapterRequestContext | undefined => {
     if (!subscription.url) {
-      return { adapter: defaultAdapter, cacheScope: "default-config", subscriptionId: subscription.id };
+      return {
+        adapter: defaultAdapter,
+        cacheScope: "default-config",
+        kind: subscription.kind,
+        parentId: subscription.parentId,
+        subscriptionId: subscription.id
+      };
     }
 
     try {
@@ -489,6 +497,8 @@ export async function registerRoutes(app: FastifyInstance, config: BaoTvBoxConfi
       return {
         adapter,
         cacheScope: `${subscription.id}:${subscription.url}`,
+        kind: subscription.kind,
+        parentId: subscription.parentId,
         subscriptionId: subscription.id
       };
     } catch {
@@ -502,7 +512,7 @@ export async function registerRoutes(app: FastifyInstance, config: BaoTvBoxConfi
     subscriptionIdOverride?: string
   ): Promise<AdapterRequestContext | undefined> => {
     if (dependencies.adapter) {
-      return { adapter: defaultAdapter, cacheScope: "dependency-adapter", subscriptionId: "default" };
+      return { adapter: defaultAdapter, cacheScope: "dependency-adapter", kind: "single", subscriptionId: "default" };
     }
 
     const settings = await readEffectiveSettings();
@@ -515,7 +525,7 @@ export async function registerRoutes(app: FastifyInstance, config: BaoTvBoxConfi
   };
   const adapterContextForSubscription = async (subscriptionId?: string): Promise<AdapterRequestContext | undefined> => {
     if (dependencies.adapter) {
-      return { adapter: defaultAdapter, cacheScope: "dependency-adapter", subscriptionId: "default" };
+      return { adapter: defaultAdapter, cacheScope: "dependency-adapter", kind: "single", subscriptionId: "default" };
     }
 
     const settings = await readEffectiveSettings();
@@ -546,6 +556,8 @@ export async function registerRoutes(app: FastifyInstance, config: BaoTvBoxConfi
     return enabledSubscriptions.map((subscription) => ({
       adapter: subscriptionAdapterFor(subscription.type, subscription.kind, subscription.url),
       cacheScope: `${subscription.id}:${subscription.url}`,
+      kind: subscription.kind,
+      parentId: subscription.parentId,
       subscriptionId: subscription.id
     }));
   };

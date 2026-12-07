@@ -8,6 +8,7 @@ import { readString } from "./routeReaders";
 import type { SourceAdapter } from "./sourceAdapterRegistry";
 import {
   aggregateSourcesForT4,
+  buildSourceDisplayNames,
   buildStreamProxyUrl,
   buildT4Subscription,
   decodeAggregatePlayUrl,
@@ -99,7 +100,13 @@ function withDeadline(operation: Promise<unknown>, timeoutMs: number): Promise<v
     timer = setTimeout(resolve, timeoutMs);
     timer.unref?.();
   });
-  return Promise.race([operation.then(() => undefined, () => undefined), deadline]).finally(() => {
+  return Promise.race([
+    operation.then(
+      () => undefined,
+      () => undefined
+    ),
+    deadline
+  ]).finally(() => {
     if (timer) {
       clearTimeout(timer);
     }
@@ -158,6 +165,12 @@ interface ResolvedT4Site {
 interface AggregateSourceEntry {
   context: AdapterRequestContext;
   source: Source;
+  /** 该源在所属订阅源列表里的原始序号（1 起），用于重名标签。 */
+  order: number;
+  /** 跨订阅重名消歧后的展示名；未重名时等于 source.name。 */
+  displayName: string;
+  /** 重名标签（如 `单3`）；未重名时为空。 */
+  tag?: string;
 }
 
 export function registerT4Routes(options: T4RouteOptions): void {
@@ -182,22 +195,30 @@ export function registerT4Routes(options: T4RouteOptions): void {
     const groups = await mapWithConcurrency(contexts, T4_AGGREGATE_CONCURRENCY, async (context) => {
       try {
         const sources = await withTimeout((signal) => context.adapter.listSources(signal), T4_SPIDER_TIMEOUT_MS, "源列表加载超时");
+        // 序号取该源在订阅源列表里的原始位置（过滤前），与后台看到的列表顺序一致。
+        const orderById = new Map(sources.map((source, index) => [source.id, index + 1] as const));
         const usable = searchableOnly ? sources.filter(isSearchableMediaSource) : aggregateSourcesForT4(sources);
-        return usable.map((source) => ({ context, source }));
+        return usable.map((source) => ({ context, source, order: orderById.get(source.id) ?? 0 }));
       } catch {
         return [];
       }
     });
-    return groups.flat();
+    const entries = groups.flat();
+    // 跨订阅重名消歧：同名源出现多次才追加标签，标签在全部订阅拍平后统一计算。
+    const displayNames = buildSourceDisplayNames(
+      entries.map((entry) => ({
+        id: entry.source.id,
+        name: entry.source.name,
+        subscriptionId: entry.context.subscriptionId,
+        kind: entry.context.kind,
+        parentId: entry.context.parentId,
+        order: entry.order
+      }))
+    );
+    return entries.map((entry, index) => ({ ...entry, displayName: displayNames[index].displayName, tag: displayNames[index].tag }));
   };
 
-  const listPage = async (
-    adapter: SourceAdapter,
-    sourceId: string,
-    categoryId: string,
-    page: number,
-    filters: Record<string, string>
-  ): Promise<MediaPage> =>
+  const listPage = async (adapter: SourceAdapter, sourceId: string, categoryId: string, page: number, filters: Record<string, string>): Promise<MediaPage> =>
     withTimeout(
       async (signal) =>
         adapter.listMediaPage
@@ -233,7 +254,7 @@ export function registerT4Routes(options: T4RouteOptions): void {
   const aggregateVod = (entry: AggregateSourceEntry, vod: T4Vod): T4Vod => ({
     ...vod,
     vod_id: encodeT4CompositeId(entry.context.subscriptionId, entry.source.id, vod.vod_id),
-    type_name: entry.source.name
+    type_name: entry.displayName
   });
 
   const aggregateDetailVod = (entry: AggregateSourceEntry, detail: MediaDetail, compositeVodId: string): T4Vod =>
@@ -260,7 +281,17 @@ export function registerT4Routes(options: T4RouteOptions): void {
   // /t4：文档口径，只暴露一个聚合 T4 站；/t4/sites：额外附带每个内部源的独立 T4 站。
   const sendSubscription = async (request: FastifyRequest, reply: FastifyReply, includePerSourceSites: boolean) => {
     const entries = await aggregateSources(request, reply, false);
-    return buildT4Subscription(baseUrlForRequest(request), entries.map(({ source }) => source), includePerSourceSites);
+    // 独立站必须携带订阅 ID：否则不同订阅里的同名源会生成完全相同的 key/api，客户端去重后只剩一个。
+    return buildT4Subscription(
+      baseUrlForRequest(request),
+      entries.map((entry) => ({
+        id: entry.source.id,
+        name: entry.source.name,
+        subscriptionId: entry.context.subscriptionId,
+        displayName: entry.displayName
+      })),
+      includePerSourceSites
+    );
   };
   app.get("/t4", async (request, reply) => sendSubscription(request, reply, false));
   app.get("/t4/sites", async (request, reply) => sendSubscription(request, reply, true));
@@ -304,7 +335,8 @@ export function registerT4Routes(options: T4RouteOptions): void {
                 home.class.push({
                   ...category,
                   type_id: encodeT4CompositeId(group.entry.context.subscriptionId, group.entry.source.id, category.type_id),
-                  type_name: `${group.entry.source.name}·${category.type_name}`
+                  // 重名标签放在整串末尾，保持 `源名·分类名 单3` 的读法。
+                  type_name: `${group.entry.source.name}·${category.type_name}${group.entry.tag ? ` ${group.entry.tag}` : ""}`
                 });
               }
               if (group.recommend) {
@@ -319,11 +351,7 @@ export function registerT4Routes(options: T4RouteOptions): void {
         const site = await resolveSite(request, reply, siteKey);
         if (!site) return reply;
         return await listCache.get<T4HomeResponse>(`home:${site.context.cacheScope}:${site.sourceId}`, async () => {
-          const categories = await withTimeout(
-            (signal) => site.context.adapter.listCategories(site.sourceId, signal),
-            T4_SPIDER_TIMEOUT_MS,
-            "分类加载超时"
-          );
+          const categories = await withTimeout((signal) => site.context.adapter.listCategories(site.sourceId, signal), T4_SPIDER_TIMEOUT_MS, "分类加载超时");
           const home: T4HomeResponse = { class: mediaCategoriesToT4Classes(categories), list: [], page: 1, pagecount: 1 };
           const first = categories.find((category) => category.id && category.name && !category.folder);
           if (first) {
@@ -380,20 +408,12 @@ export function registerT4Routes(options: T4RouteOptions): void {
           if (!entry) {
             return reply.send({ list: [] });
           }
-          const detail = await withTimeout(
-            () => entry.context.adapter.getMediaDetail(entry.source.id, decoded.payload),
-            T4_SPIDER_TIMEOUT_MS,
-            "详情加载超时"
-          );
+          const detail = await withTimeout(() => entry.context.adapter.getMediaDetail(entry.source.id, decoded.payload), T4_SPIDER_TIMEOUT_MS, "详情加载超时");
           return reply.send({ list: detail ? [aggregateDetailVod(entry, detail, firstId)] : [] });
         }
         const site = await resolveSite(request, reply, siteKey);
         if (!site) return reply;
-        const detail = await withTimeout(
-          () => site.context.adapter.getMediaDetail(site.sourceId, firstId),
-          T4_SPIDER_TIMEOUT_MS,
-          "详情加载超时"
-        );
+        const detail = await withTimeout(() => site.context.adapter.getMediaDetail(site.sourceId, firstId), T4_SPIDER_TIMEOUT_MS, "详情加载超时");
         return reply.send({ list: detail ? [mediaDetailToT4Vod(detail)] : [] });
       }
 
@@ -412,9 +432,8 @@ export function registerT4Routes(options: T4RouteOptions): void {
           if (!entry) {
             return reply.send({ page, pagecount: page, list: [] });
           }
-          const result = await listCache.get<MediaPage>(
-            `cat:${entry.context.cacheScope}:${entry.source.id}:${decoded.payload}:${page}:${extend}`,
-            () => listPage(entry.context.adapter, entry.source.id, decoded.payload, page, filters)
+          const result = await listCache.get<MediaPage>(`cat:${entry.context.cacheScope}:${entry.source.id}:${decoded.payload}:${page}:${extend}`, () =>
+            listPage(entry.context.adapter, entry.source.id, decoded.payload, page, filters)
           );
           const converted = mediaPageToT4List(result, page);
           converted.list = converted.list.map((vod) => aggregateVod(entry, vod));
@@ -422,9 +441,8 @@ export function registerT4Routes(options: T4RouteOptions): void {
         }
         const site = await resolveSite(request, reply, siteKey);
         if (!site) return reply;
-        const result = await listCache.get<MediaPage>(
-          `cat:${site.context.cacheScope}:${site.sourceId}:${categoryId}:${page}:${extend}`,
-          () => listPage(site.context.adapter, site.sourceId, categoryId, page, filters)
+        const result = await listCache.get<MediaPage>(`cat:${site.context.cacheScope}:${site.sourceId}:${categoryId}:${page}:${extend}`, () =>
+          listPage(site.context.adapter, site.sourceId, categoryId, page, filters)
         );
         return mediaPageToT4List(result, page);
       }

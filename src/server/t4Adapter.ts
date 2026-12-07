@@ -1,6 +1,7 @@
 import type { MediaCategory, MediaDetail, MediaItem, MediaPage, ResolvedPlay, Source } from "../shared/media";
 import { isBrowsableMediaSource } from "../shared/media";
 import type { MediaFilter } from "../shared/media";
+import type { SubscriptionKind } from "../shared/settings";
 
 /**
  * T4（TVBox type=4）协议适配层：只做“内部数据结构 → MacCMS 风格 JSON”的协议翻译，
@@ -151,7 +152,10 @@ function stripCoverHeaderSuffix(value: string): string {
 
 function sanitizeVodText(value: string): string {
   // $$$/#/$ 是播放串分隔符，出现在剧集名或线路名里会破坏客户端拆分。
-  return value.replace(/\$\$\$/g, "／").replace(/[$#]/g, " ").trim();
+  return value
+    .replace(/\$\$\$/g, "／")
+    .replace(/[$#]/g, " ")
+    .trim();
 }
 
 export function mediaItemToT4Vod(item: MediaItem): T4Vod {
@@ -238,11 +242,20 @@ export interface T4SubscriptionSite {
   ext: string;
 }
 
-export function buildT4Subscription(baseUrl: string, sources: Array<Pick<Source, "id" | "name">>, includePerSourceSites: boolean): { sites: T4SubscriptionSite[] } {
+/** /t4/sites 里每个独立站需要的源身份：订阅 ID 必须随 siteKey 一起下发，否则跨订阅撞 key。 */
+export interface T4SubscriptionSource {
+  id: string;
+  name: string;
+  subscriptionId: string;
+  /** 重名消歧后的展示名；缺省时回退到源名。 */
+  displayName?: string;
+}
+
+export function buildT4Subscription(baseUrl: string, sources: T4SubscriptionSource[], includePerSourceSites: boolean): { sites: T4SubscriptionSite[] } {
   const sites: T4SubscriptionSite[] = [
     {
       key: T4_MAIN_SITE_KEY,
-      name: "BaoTV聚合",
+      name: "server聚合",
       type: 4,
       api: new URL(`/t4/${T4_MAIN_SITE_KEY}`, baseUrl).toString(),
       searchable: 1,
@@ -253,10 +266,12 @@ export function buildT4Subscription(baseUrl: string, sources: Array<Pick<Source,
   ];
   if (includePerSourceSites) {
     for (const source of sources) {
-      const siteKey = encodeT4SiteKey(source.id);
+      // siteKey 必须带订阅 ID：不同订阅里的同名源（如 csp_XiaoYi）否则会生成完全相同的 key 与 api，
+      // 客户端去重后只剩一个，且请求会回落到主订阅。
+      const siteKey = encodeT4SiteKey(source.id, source.subscriptionId);
       sites.push({
         key: siteKey,
-        name: source.name,
+        name: source.displayName ?? source.name,
         type: 4,
         api: new URL(`/t4/${encodeURIComponent(siteKey)}`, baseUrl).toString(),
         searchable: 1,
@@ -267,6 +282,42 @@ export function buildT4Subscription(baseUrl: string, sources: Array<Pick<Source,
     }
   }
   return { sites };
+}
+
+/** 参与展示名计算的源身份；order 是该源在所属订阅源列表里的原始序号（1 起）。 */
+export interface T4SourceDisplayEntry {
+  id: string;
+  name: string;
+  subscriptionId: string;
+  kind: SubscriptionKind;
+  parentId?: string;
+  order: number;
+}
+
+export interface T4SourceDisplayName {
+  /** 展示名：跨订阅重名时为 `源名 单3` / `源名 多12`，未重名时与源名一致。 */
+  displayName: string;
+  /** 仅在重名时存在，供需要把标签放到整串末尾的场景（如 `源名·分类名 单3`）使用。 */
+  tag?: string;
+}
+
+/**
+ * 跨订阅重名消歧：只有同名源出现多次时才追加标签，标签首字区分单仓/多仓子仓，数字是该源在
+ * 所属订阅源列表中的序号。直播源不会进入 /t4/sites，因此不设「直」标签。
+ * 纯函数：只依赖入参，不读任何全局状态。
+ */
+export function buildSourceDisplayNames(entries: readonly T4SourceDisplayEntry[]): T4SourceDisplayName[] {
+  const nameCounts = new Map<string, number>();
+  for (const entry of entries) {
+    nameCounts.set(entry.name, (nameCounts.get(entry.name) ?? 0) + 1);
+  }
+  return entries.map((entry) => {
+    if ((nameCounts.get(entry.name) ?? 0) <= 1) {
+      return { displayName: entry.name };
+    }
+    const tag = `${entry.kind === "single" && entry.parentId ? "多" : "单"}${entry.order}`;
+    return { displayName: `${entry.name} ${tag}`, tag };
+  });
 }
 
 /**
