@@ -1,10 +1,10 @@
-# BaoTvBox Project Overview
+# TvBoxServer Project Overview
 
 [🇨🇳 Chinese](./README.md) ｜ **🇬🇧 English**
 
 > The Chinese and English versions live in two separate files; click the language above to switch while previewing the repository. `README.md` is the authoritative version.
 
-BaoTvBox is a TV-oriented media app that runs on fnOS / NAS and ships as Docker plus an FPK package. What it does is turn **TVBox-style subscription configs that you add yourself into browsable, playable on-demand and live content**: the server handles subscription parsing, source scheduling, playback resolution and persistence, while video decoding happens on the client — either in a browser page or inside a TV app that subscribes to the gateway's `type=4` endpoint. Any device on the LAN can open the same instance in a browser for configuration and playback; the server does not need a local display or GPU.
+TvBoxServer is a TV-oriented media app that runs on fnOS / NAS and ships as Docker plus an FPK package. What it does is turn **TVBox-style subscription configs that you add yourself into browsable, playable on-demand and live content**: the server handles subscription parsing, source scheduling, playback resolution and persistence, while video decoding happens on the client — either in a browser page or inside a TV app that subscribes to the gateway's `type=4` endpoint. Any device on the LAN can open the same instance in a browser for configuration and playback; the server does not need a local display or GPU.
 
 > This project provides and maintains no media content and ships with no preconfigured subscriptions. Add subscriptions you are entitled to access yourself in the install wizard or settings page, and comply with local law and the content provider's terms.
 
