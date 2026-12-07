@@ -11,18 +11,24 @@ BaoTvBox is a TV-oriented media app that runs on fnOS / NAS and ships as Docker 
 ## How it works
 
 ```
-Browser TV UI / LAN devices
-        |  REST API + static pages
-        v
-Fastify gateway (subscription aggregation, source scheduling,
-                 playback resolution, stream reverse proxy)
-        |
-   +----+------------+--------------+
-   v    v            v              v
- HTTP  DRPY2       Android        Live sources
- CMS   JS rules    Spider (JAR)   TXT / M3U
-        +----+------------+--------------+
-             v
+Browser TV UI / LAN devices / T4 clients such as LG-TVbox
+        |  REST API + static pages + /t4 protocol
+        v  host port (8088 by default, changeable in the install wizard)
++--------------------------------------------------------------+
+| tv-box-server main service - fixed 8088 inside the container  |
+| Fastify gateway: subscription aggregation, source scheduling, |
+|                   playback resolution, /stream reverse proxy   |
++--+---------------------+------------------------+-------------+
+   | Unix socket         | HTTP :5759             | HTTP :5761
+   v                     v                        v
+tv-box-drpy        tv-box-drpy-egress       tv-box-android-spider
+no TCP port         5759 DRPY public egress  9979 APK bridge (in-container)
+worker.sock         5760 Android forward     (only when Android Spider
+                         proxy                    is enabled)
+                    5761 Android bridge gateway
+   |                     |                        |
+   +----------+----------+------------+-----------+
+              v
 SQLite (subscriptions, source health, favourites, history,
         progress, playlists, skip rules)
 ```
@@ -35,6 +41,31 @@ Every site in a subscription is dispatched according to what it declares, and al
 | `type=3` + `drpy2*.js`        | The DRPY2 container executes the JavaScript rule         |
 | `type=3` + `csp_*` + JAR      | The Android Spider container (ReDroid) runs the CatVod JAR |
 | Unknown, or no runtime described | Marked unsupported — unknown scripts, JARs and page code are never executed |
+
+## Containers, images and ports
+
+A normal install runs three containers, and a fourth one is added when Android Spider is enabled. **Every in-container port is fixed** (pinned in the Compose environment and in the code defaults); only the host port of the main service can be changed.
+
+| Role | Container name (= Compose service name) | Image | Ports | Published to host | Purpose |
+| --- | --- | --- | --- | --- | --- |
+| Main service | `tv-box-server` | `bloodskyfirst/tv-box-server:<tag>` | fixed `8088` in-container; host side `8088` by default | **Yes (the only exposed port)** | Web UI, REST API, `/t4` protocol endpoints, `/stream` reverse proxy |
+| DRPY runtime | `tv-box-drpy` | `bloodskyfirst/tv-box-drpy:<tag>` | no TCP port | No | Talks to the main service over the Unix socket `/run/baotvbox-drpy/worker.sock` on the shared volume `tv-box-drpy-run`; attached only to the internal `drpy_runtime` network, and every public request is handed to the controlled egress |
+| Controlled egress | `tv-box-drpy-egress` | `bloodskyfirst/tv-box-drpy-egress:<tag>` | `5759` / `5760` / `5761` | No | `5759` DRPY public egress (`POST /fetch`, `GET /health`); `5760` Android forward proxy; `5761` Android bridge gateway (forwards to `9979` on the Android container) |
+| Android Spider (optional) | `tv-box-android-spider` | `bloodskyfirst/tv-box-android-spider:<tag>` | `9979` | No | Bridge HTTP server inside the APK; the main service reaches it through `http://tv-box-drpy-egress:5761` and never connects to the container directly |
+
+Naming conventions:
+
+* **Project and containers**: the Compose project is `tv-box-server`, and container names match the Compose service names. Containers reach each other by **service name** over DNS (for example the main service calls `http://tv-box-drpy-egress:5761`), not by `container_name`, so rename both together.
+
+* **The three Node images are the same code**: the main service, DRPY and the controlled egress only differ in their start command (`dist/server/index.js` / `dist/drpy/index.js` / `dist/drpy/egressProxy.js`). Build once and tag three times; layers are shared when pushing. Any change under `src/drpy/*` requires re-tagging all three, while changes limited to `src/server/*` or the frontend only need the main service rebuilt.
+
+* **Use immutable date tags** (such as `20261208`) instead of relying on `:latest`. Deploy locally with `docker compose up -d --no-build --pull never`; on a remote server run `docker compose pull` and then `up -d`.
+
+* **Named volumes**: `tv-box-drpy-run` (DRPY socket runtime directory, regenerated on recreate) and `tv-box-android-app-data` (Android credentials and WebView data — deleting it or switching to a fresh volume loses login state).
+
+* **Paths you must not rename**: on fnOS the host data directory `/var/apps/bao-tv-box/shares/bao-tv-box/data` and the log file `/var/log/apps/bao-tv-box.log` belong to the fnOS app contract (`appname=bao-tv-box`, validated by the uninstall script) and are unrelated to container/image renames. The log file must already exist as a regular file, otherwise Docker creates a directory with that name and the container fails to start. On a non-fnOS host, point them at your own paths.
+
+Network layout: the main service and the egress sit on `default` (public egress allowed); DRPY sits only on `drpy_runtime` (`internal: true`, no outbound route); Android Spider sits on `android_runtime`. Except for the main service's host port, all ports are visible only inside the Docker networks and cannot be reached from the LAN.
 
 ## Feature areas
 
@@ -59,6 +90,58 @@ Every site in a subscription is dispatched according to what it declares, and al
 * **Diagnostics and operations**: health check, device passthrough status, system info, unified log viewer, cache cleanup, audio device probing and test tone, and diagnostic archive export/share.
 
 * **Update check**: manual or automatic check for new versions, showing only the changelog and download link.
+
+## Outbound API (T4 / type=4)
+
+The main service serves its own REST API and the TVBox `type=4` protocol on the same port, so a TV client (LG-TVbox and friends) can subscribe to it as a single site. Every T4 endpoint is a bare `GET`, no User-Agent check, always answers JSON and sets `cache-control: no-store`.
+
+### Subscription entries
+
+| Endpoint | What it returns |
+| --- | --- |
+| `GET /t4` | One aggregate site `main` (named "server聚合", `api` points at `/t4/main`) |
+| `GET /t4/subscription` | Identical to `/t4`, kept for older clients |
+| `GET /t4/sites` | The aggregate site plus one standalone site per internal source; `key` is `<sourceId>@<subscriptionId>` and `api` is `/t4/<URL-encoded key>` |
+
+Site fields are fixed: `type: 4`, `searchable: 1`, `quickSearch: 1`, `filterable: 1`, `ext: ""`.
+
+* **Standalone sites must carry the subscription ID**: otherwise same-named sources from different subscriptions would produce identical `key` and `api`, the client would deduplicate them down to one, and requests would fall back to the primary subscription. A `siteKey` without `@` resolves against the default (primary) subscription.
+
+* **Cross-subscription duplicate labels**: when the same source name appears more than once, the display name gets ` 单N` (single-repo) or ` 多N` (a sub-repo expanded from a multi-repo) appended, where `N` is the source's original 1-based position in its own subscription's source list; no label when the name is unique. Aggregate home categories read `源名·分类名 单3`. Live sources never enter T4, so there is no live label.
+
+### Site endpoint `GET /t4/:siteKey`
+
+`siteKey` is `main` (aggregate) or `<sourceId>@<subscriptionId>` (standalone); the query string selects one of five operations:
+
+| Operation | Query | Notes |
+| --- | --- | --- |
+| Home | `filter=true` | Returns `class` (categories) plus `list` (first page of the first category as recommendations). The aggregate site merges at most the first 6 sources |
+| Search | `wd=<keyword>&pg=<page>` | Never cached. The aggregate site merges at most the first 24 searchable sources |
+| Detail | `ac=detail&ids=<id[,id...]>` | Only the first id is used; `ids` takes precedence over `t` |
+| Category list | `ac=detail\|videolist\|list&t=<category>&pg=<page>&extend=<JSON>` | When `extend` is an object containing `filters`, those are merged into the filter parameters |
+| Play | `flag=<line>&play=<episode url>` | Always answers `parse: 0`; addresses that require Referer/Cookie/Origin are rewritten to the `/stream` proxy so the headers are added server-side |
+
+* **Source locating on the aggregate site**: `type_id` / `vod_id` are composite ids `subscriptionId::sourceId::payload`, and episode urls in details carry a `baotvbox:` prefix. A play request that only sends `flag+play` can still be routed back to the exact subscription and source.
+
+* **Play-string separators**: lines `$$$`, episodes `#`, episode name and url `$`. Episode values only drop protocols a TV can never play (`p2p:`, `thunder:`, `magnet:`, `ed2k:`, `ftp:`, `sftp:`, `file:`, `data:`); custom tokens used by third-party JARs (such as `hg1dm:` or `pgc@...`) are passed through untouched. Play results, on the other hand, only accept http/https.
+
+* **Error contract**: unknown requests answer `{code:0,msg:"unsupported",list:[]}`; failures also answer HTTP 200 with `{code:-1,msg,list:[]}` so the client never mistakes an error page for a JSON parse failure.
+
+* **Stream proxy**: `GET /stream?u=<upstream>&h[referer]=...&h[cookie]=...` (the `r=<referer>` shorthand is also accepted) is a pure byte-stream passthrough — no decoding, no transcoding, nothing written to disk. Segments and sub-playlists inside an HLS manifest are rewritten to keep going through `/stream` so the whole chain carries the headers.
+
+### Time budgets and caching
+
+LG-TVbox's `Http.get` times out after 15 seconds, so every server-side budget is bound by "must stay under 15 seconds":
+
+| Item | Budget |
+| --- | --- |
+| A single Spider call (source list / categories / list / search / detail) | 10 s |
+| One aggregate home item | 3.5 s |
+| Aggregate home total | 8.5 s — returns whatever has finished, in-flight work keeps running for the next cache fill |
+| Play resolution | 12 s |
+| Aggregate concurrency | 4 for source list and search, 4 for home |
+
+Home and category lists use a 15-minute in-memory cache (256 entries max); search results and play addresses are never cached (they usually carry dynamic tokens or timestamps). The T4 play path does not go through the resolve cache of `/api/player/resolve`.
 
 ## Settings
 
@@ -114,9 +197,9 @@ Five tabs. Changes take effect as soon as they are saved inside the app; togglin
 
 * **Play URLs are never cached**: most sources issue URLs with a dynamic token or timestamp, so caching would break playback. Logs may contain search terms, channels, sources and play URLs; check for short-lived signatures and privacy details before sharing them.
 
-* **Data and backups**: the data directory is `/var/apps/bao-tv-box/shares/bao-tv-box/data` (SQLite, audio settings, title index, temporary live HLS). Stop the app before migrating or backing the whole thing up, and note that "Clear cache" on the diagnostics page does not delete SQLite data. Android-side credentials and WebView data live on a separate volume, so uninstall-with-data-deletion or manually removing that volume loses login state.
+* **Data and backups**: the data directory is `/var/apps/bao-tv-box/shares/bao-tv-box/data` (SQLite, audio settings, title index, temporary live HLS). Stop the app before migrating or backing the whole thing up, and note that "Clear cache" on the diagnostics page does not delete SQLite data. Android-side credentials and WebView data live in the named volume `tv-box-android-app-data`, so uninstall-with-data-deletion, removing that volume or switching to a fresh one loses login state.
 
-* **Reinstalling the same version**: after pushing an image with an unchanged version tag, fnOS may keep the old cache, so use Docker → Projects → bao-tv-box → Stop then Build. Build only re-reads the Compose file, pulls the image and recreates containers — it does not compile on the NAS. Do not delete the project or its application data.
+* **Reinstalling the same version**: after pushing an image with an unchanged version tag, fnOS may keep the old cache, so use Docker → Projects → the matching project → Stop then Build. Build only re-reads the Compose file, pulls the image and recreates containers — it does not compile on the NAS. Do not delete the project or its application data. An FPK install keeps the fnOS project name `bao-tv-box`; a hand-written Compose deployment uses the project name `tv-box-server`.
 
 * **Log location**: unified logging at `/var/log/apps/bao-tv-box.log`, with `[lifecycle:*]` and `[container:main|drpy|egress|android]` prefixes separating stage and container. When reporting issues, include the device architecture and redacted logs.
 

@@ -12,3 +12,4 @@ coverage/
 data/
 *.log
 *.tsbuildinfo
+.workbuddy/
