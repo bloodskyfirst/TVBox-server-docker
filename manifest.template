@@ -1,0 +1,14 @@
+appname               = bao-tv-box
+version               = __PACKAGE_VERSION__
+display_name          = "${common.display_name}"
+desc                  = "${common.desc}"
+platform              = all
+source                = thirdparty
+desktop_uidir         = ui
+desktop_applaunchname = bao-tv-box.Application
+maintainer            = Ostaer
+maintainer_url        = https://gitee.com/ostaer/bao-tv-box
+distributor           = Ostaer
+distributor_url       = https://gitee.com/ostaer/bao-tv-box
+service_port          = 8088
+checkport             = false
