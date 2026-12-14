@@ -50,8 +50,16 @@ const T4_LIST_CACHE_TTL_MS = 15 * 60 * 1000;
 const T4_LIST_CACHE_MAX_ENTRIES = 256;
 /** 聚合站点单页最多并入的源数量与并发，避免一次首页请求打爆所有 Spider。 */
 const T4_AGGREGATE_HOME_SOURCE_LIMIT = 6;
-const T4_AGGREGATE_SEARCH_SOURCE_LIMIT = 24;
-const T4_AGGREGATE_CONCURRENCY = 4;
+/**
+ * 搜索不再截断源数量：截断会让排在后面的源永远搜不到，是「搜 100+ 源却 0 结果」的根因之一。
+ * 与原生 /api/search 对齐，搜索全部可搜索源，只靠并发与单源超时控制压力。
+ */
+const T4_AGGREGATE_CONCURRENCY = 10;
+/**
+ * 搜索单源超时 15 秒：与原生 /api/search 的 AGGREGATE_SEARCH_SOURCE_TIMEOUT_MS 对齐。
+ * 单站搜索（LG 逐站点请求走这条）此前只有 10 秒，慢网下大量源直接超时判空，是 0 结果的直接原因。
+ */
+const T4_SEARCH_SOURCE_TIMEOUT_MS = 15_000;
 /** 聚合首页单项超时与总预算：超预算先返回已完成部分，绝不让 LG 硬超时。 */
 const T4_AGGREGATE_HOME_ITEM_TIMEOUT_MS = 3_500;
 const T4_AGGREGATE_HOME_BUDGET_MS = 8_500;
@@ -228,13 +236,18 @@ export function registerT4Routes(options: T4RouteOptions): void {
       "分类列表加载超时"
     );
 
-  const searchPage = async (adapter: SourceAdapter, sourceId: string, keyword: string, page: number): Promise<MediaPage> =>
+  /**
+   * quick=true 与原生 /api/search 完全一致：很多源（苹果CMS/drpy）只有在 quick=1 时才返回搜索结果，
+   * quick=0 要么返回空、要么返回无关推荐，是「搜 100+ 源却 0 结果」的核心根因。
+   * 超时同样放宽到 15 秒，给慢源足够时间，避免慢网下被 10 秒硬掐断。
+   */
+  const searchPage = async (adapter: SourceAdapter, sourceId: string, keyword: string, page: number, timeoutMs = T4_SEARCH_SOURCE_TIMEOUT_MS): Promise<MediaPage> =>
     withTimeout(
       async (signal) =>
         adapter.searchMediaPage
-          ? adapter.searchMediaPage({ sourceId, keyword, page, quick: false, signal })
-          : { items: await adapter.searchMedia({ sourceId, keyword, page, quick: false, signal }), page },
-      T4_SPIDER_TIMEOUT_MS,
+          ? adapter.searchMediaPage({ sourceId, keyword, page, quick: true, signal })
+          : { items: await adapter.searchMedia({ sourceId, keyword, page, quick: true, signal }), page },
+      timeoutMs,
       "搜索超时"
     );
 
@@ -296,6 +309,16 @@ export function registerT4Routes(options: T4RouteOptions): void {
   app.get("/t4", async (request, reply) => sendSubscription(request, reply, false));
   app.get("/t4/sites", async (request, reply) => sendSubscription(request, reply, true));
   app.get("/t4/subscription", async (request, reply) => sendSubscription(request, reply, false));
+
+  // WebSocket 加速链路的订阅入口：返回与 /t4/sites 相同的站点，但顶层带 socket 标记。
+  // api 仍是 HTTP 地址作为回退；仅识别该标记的客户端（新版 LG-TVbox）才改用 WS 订阅。
+  app.get("/t4/sites-socket", async (request, reply) => {
+    const subscription = await sendSubscription(request, reply, true);
+    const wsUrl = new URL("/socket", baseUrlForRequest(request));
+    // new URL 会继承 http/https，WebSocket 必须显式换成 ws/wss，否则客户端连不上。
+    wsUrl.protocol = wsUrl.protocol === "https:" ? "wss:" : "ws:";
+    return { ...subscription, socket: { url: wsUrl.toString(), protocol: 1 } };
+  });
 
   app.get<{ Params: { siteKey: string }; Querystring: Record<string, unknown> }>("/t4/:siteKey", async (request, reply) => {
     const query = request.query;
@@ -370,10 +393,11 @@ export function registerT4Routes(options: T4RouteOptions): void {
       if (keyword) {
         const page = readPage(query.pg);
         if (isAggregate) {
-          const entries = (await aggregateSources(request, reply, true)).slice(0, T4_AGGREGATE_SEARCH_SOURCE_LIMIT);
+          // 搜索全部可搜索源（不再截断到前 24 个），单源超时各自独立，慢源失败不影响其余结果。
+          const entries = await aggregateSources(request, reply, true);
           const groups = await mapWithConcurrency(entries, T4_AGGREGATE_CONCURRENCY, async (entry) => {
             try {
-              return { entry, result: await searchPage(entry.context.adapter, entry.source.id, keyword, page) };
+              return { entry, result: await searchPage(entry.context.adapter, entry.source.id, keyword, page, T4_SEARCH_SOURCE_TIMEOUT_MS) };
             } catch {
               return { entry, result: undefined };
             }

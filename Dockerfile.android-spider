@@ -9,6 +9,11 @@ RUN sdkmanager --install "ndk;${ANDROID_NDK_VERSION}"
 
 WORKDIR /workspace
 COPY android-spider-bridge/ ./
+# 预置 Gradle 发行包：构建环境若继承了本地代理，gradlew 联网下载会拿到截断的 zip
+# （zip END header not found）。COPY 本地包并把 wrapper 的下载地址改成本地文件，构建不再依赖网络。
+COPY vendor/gradle/ /opt/gradle/
+RUN sed -i 's|^distributionUrl=.*|distributionUrl=file\\:/opt/gradle/gradle-8.7-bin.zip|' \
+      /workspace/gradle/wrapper/gradle-wrapper.properties
 # 用 sh 显式调用，不依赖 gradlew 的可执行位和 shebang，避免 Windows 构建上下文带来的差异。
 RUN sh ./gradlew --no-daemon :app:assembleRelease
 

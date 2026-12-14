@@ -33,6 +33,11 @@ final class SpiderCrashCircuitBreaker {
     private static final String QUARANTINE_PREFIX = "quarantine.";
     // 看门狗主动杀进程前留下标记；重启后据此区分"我们自己的超时"和"第三方 JAR 真崩溃"。
     private static final String WATCHDOG_KILL_SOURCE_KEY = "watchdog_kill_source";
+    // 超时标记不能只认单一 sourceKey：worker 在看门狗 kill 的 200ms 延迟窗口内可能推进到
+    // 队列里的下一个任务，ACTIVE_SOURCE_KEY 已被覆盖。用时间戳标记"本次退出的确是看门狗发起的"，
+    // 重启后据此豁免窗口内所有在途租约，避免把无辜的下一个源误隔离 24 小时。
+    private static final String WATCHDOG_KILL_AT_KEY = "watchdog_kill_at";
+    private static final long WATCHDOG_MARK_FRESH_MS = 30L * 1_000L;
     private static final String QUARANTINE_API_SUFFIX = ".api";
     private static final String QUARANTINE_FINGERPRINT_SUFFIX = ".jar_fingerprint";
     private static final String QUARANTINE_OPERATION_SUFFIX = ".operation";
@@ -97,6 +102,7 @@ final class SpiderCrashCircuitBreaker {
                 .putLong(ACTIVE_STARTED_AT_KEY, now)
                 .remove(ACTIVE_FAILURE_KEY)
                 .remove(WATCHDOG_KILL_SOURCE_KEY)
+                .remove(WATCHDOG_KILL_AT_KEY)
                 .commit();
         if (!saved) throw new IllegalStateException("无法记录 Android Spider 执行状态");
     }
@@ -124,8 +130,13 @@ final class SpiderCrashCircuitBreaker {
 
     private synchronized void persistWatchdogKill() {
         String sourceKey = preferences.getString(ACTIVE_SOURCE_KEY, "");
-        if (sourceKey == null || sourceKey.isEmpty()) return;
-        if (!preferences.edit().putString(WATCHDOG_KILL_SOURCE_KEY, sourceKey).commit()) {
+        long now = System.currentTimeMillis();
+        // 时间戳是主标记：只要本次退出由看门狗发起，窗口内推进到的所有在途租约都要豁免。
+        // sourceKey 保留仅用于日志诊断，不再作为唯一的归因依据。
+        if (!preferences.edit()
+                .putLong(WATCHDOG_KILL_AT_KEY, now)
+                .putString(WATCHDOG_KILL_SOURCE_KEY, safeValue(sourceKey, ""))
+                .commit()) {
             Log.e(TAG, "Failed to persist watchdog restart marker source=" + sourceKey);
         }
     }
@@ -133,8 +144,13 @@ final class SpiderCrashCircuitBreaker {
     private synchronized void recoverInterruptedExecution() {
         String sourceKey = preferences.getString(ACTIVE_SOURCE_KEY, "");
         String watchdogSource = safeValue(preferences.getString(WATCHDOG_KILL_SOURCE_KEY, ""), "");
+        long watchdogKillAt = preferences.getLong(WATCHDOG_KILL_AT_KEY, 0L);
+        long now = System.currentTimeMillis();
         // 标记只对本次重启有效，读完立即清除，避免影响后续真实崩溃的归因。
-        preferences.edit().remove(WATCHDOG_KILL_SOURCE_KEY).commit();
+        preferences.edit()
+                .remove(WATCHDOG_KILL_SOURCE_KEY)
+                .remove(WATCHDOG_KILL_AT_KEY)
+                .commit();
         if (sourceKey == null || sourceKey.isEmpty()) return;
 
         String api = safeValue(preferences.getString(ACTIVE_API_KEY, ""), "csp_unknown");
@@ -142,16 +158,21 @@ final class SpiderCrashCircuitBreaker {
         String operation = safeValue(preferences.getString(ACTIVE_OPERATION_KEY, ""), "unknown");
         String failure = safeValue(preferences.getString(ACTIVE_FAILURE_KEY, ""), "Android 进程在执行期间异常退出");
         long startedAt = preferences.getLong(ACTIVE_STARTED_AT_KEY, 0L);
-        if (!isFreshActiveLease(startedAt, System.currentTimeMillis())) {
+        if (!isFreshActiveLease(startedAt, now)) {
             finish(sourceKey);
             Log.w(TAG, "Discarded expired Spider interaction lease source=" + sourceKey + ", startedAt=" + startedAt);
             return;
         }
-        if (sourceKey.equals(watchdogSource)) {
+        // 看门狗主动重启：只看时间戳标记是否新鲜，不再要求 sourceKey 精确相等。
+        // 因为 kill 前有 200ms 延迟，worker 可能已推进到队列里的下一个任务并覆盖 ACTIVE_SOURCE_KEY；
+        // 旧逻辑用 sourceKey.equals(watchdogSource) 判断，会把这个无辜的下一个源误隔离 24 小时。
+        boolean watchdogInitiated = watchdogKillAt > 0L && now >= watchdogKillAt && now - watchdogKillAt < WATCHDOG_MARK_FRESH_MS;
+        if (watchdogInitiated || sourceKey.equals(watchdogSource)) {
             // 这是桥自己因超时杀掉了进程：源没有把进程搞崩，只清租约，不写 24 小时隔离。
             finish(sourceKey);
             Log.w(TAG, "Spider watchdog restarted process during source=" + sourceKey
-                    + ", api=" + api + ", operation=" + operation + "; lease cleared without quarantine");
+                    + ", api=" + api + ", operation=" + operation + ", markedSource=" + watchdogSource
+                    + "; lease cleared without quarantine");
             return;
         }
         long quarantineUntil = System.currentTimeMillis() + QUARANTINE_DURATION_MS;

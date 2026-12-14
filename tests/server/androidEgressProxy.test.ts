@@ -1,5 +1,5 @@
 import { createServer as createHttpServer, request as httpRequest, type Server as HttpServer } from "node:http";
-import { createConnection, createServer as createTcpServer, type Server as TcpServer } from "node:net";
+import { createConnection, createServer as createTcpServer, type Server as TcpServer, type Socket } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createAndroidBridgeGatewayServer, createAndroidForwardProxyServer } from "../../src/drpy/androidEgressProxy";
 
@@ -82,7 +82,33 @@ async function connectThroughProxy(proxyPort: number, authority: string, payload
         resolve(output);
       }
     });
-    client.once("error", (error) => {
+    client.on("error", (error) => {
+      clearTimeout(timeout);
+      reject(error);
+    });
+  });
+}
+
+async function openConnectTunnel(proxyPort: number, authority: string): Promise<Socket> {
+  return new Promise((resolve, reject) => {
+    const client = createConnection({ host: "127.0.0.1", port: proxyPort });
+    let output = "";
+    const timeout = setTimeout(() => {
+      client.destroy();
+      reject(new Error("CONNECT tunnel 测试超时"));
+    }, 3_000);
+
+    client.on("connect", () => {
+      client.write(`CONNECT ${authority} HTTP/1.1\r\nHost: ${authority}\r\n\r\n`);
+    });
+    client.on("data", (chunk) => {
+      output += chunk.toString("utf8");
+      if (output.includes("\r\n\r\n")) {
+        clearTimeout(timeout);
+        resolve(client);
+      }
+    });
+    client.on("error", (error) => {
       clearTimeout(timeout);
       reject(error);
     });
@@ -138,6 +164,27 @@ describe("Android Spider controlled egress", () => {
 
     await expect(connectThroughProxy(proxyPort, `public.example:${echoPort}`, "ping-through-proxy")).resolves.toContain("ping-through-proxy");
     expect(resolveAddresses).toHaveBeenCalledWith("public.example");
+  });
+
+  it("keeps serving after a CONNECT tunnel is reset", async () => {
+    const resetUpstream = createTcpServer((socket) => {
+      socket.on("error", () => undefined);
+      socket.write("ready");
+    });
+    const resetPort = await listen(resetUpstream);
+    const resolveAddresses = vi.fn(async () => [{ address: "127.0.0.1", family: 4 as const }]);
+    const proxyPort = await listen(createAndroidForwardProxyServer({ resolveAddresses }));
+
+    const client = await openConnectTunnel(proxyPort, `public.example:${resetPort}`);
+    client.destroy();
+    await new Promise<void>((resolve) => setTimeout(resolve, 20));
+
+    const healthy = createHttpServer((_request, response) => response.end("still-alive"));
+    const healthyPort = await listen(healthy);
+    await expect(requestThroughProxy(proxyPort, `http://public.example:${healthyPort}/health`)).resolves.toMatchObject({
+      body: "still-alive",
+      statusCode: 200
+    });
   });
 
   it("exposes a fixed streaming gateway from BaoTvBox to the Android bridge", async () => {

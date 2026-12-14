@@ -12,7 +12,7 @@ TvBoxServer 是一个部署在飞牛 fnOS / NAS 上的电视端影院应用，�
 
 ```
 浏览器 TV UI / 局域网设备 / LG-TVbox 等 T4 客户端
-        │  REST API + 静态页 + /t4 协议
+        │  REST API + 静态页 + /t4 协议（HTTP / WebSocket 订阅）
         ▼  宿主端口（默认 8088，安装向导可改）
 ┌──────────────────────────────────────────────────────────────┐
 │ tv-box-server 主服务 · 容器内固定 8088                         │
@@ -58,6 +58,10 @@ SQLite（订阅、源状态、收藏、历史、进度、播放列表、跳过�
 
 * **镜像标签用不可变日期标签**（如 `20261208`），不要依赖 `:latest`。本机部署用 `docker compose up -d --no-build --pull never`；远程服务器用 `docker compose pull` 后再 `up -d`。
 
+* **运行时基座可自托管**：快速发版镜像（`Dockerfile.release`）复用一份预构建基座，里面含分架构生产 `node_modules`（`better-sqlite3` 等原生模块）、系统包与 yt-dlp；基座地址与依赖指纹固定在 `scripts/runtime-base.env`，默认指向项目作者的腾讯云 CCR。若要摆脱该外部依赖、把基座托管到自己的 Docker Hub，执行 `npm run docker:login` 后运行 `npm run runtime-base:push`（双架构 `buildx`，推送 `bloodskyfirst/bao-tv-box-runtime-base`），脚本会自动把新摘要与依赖指纹写回 `scripts/runtime-base.env`。此后 `USE_RUNTIME_BASE=1`（默认）发版即从自己的基座构建；运行时拉到的成品镜像始终自包含，不依赖基座仓库在线。应急兜底仍可用 `USE_RUNTIME_BASE=0` 从 `Dockerfile` 全量构建。
+
+* **yt-dlp 预下载（可选加速）**：基座构建时若从 GitHub 现下 yt-dlp，国内链路常低于 100KB/s、易触发构建内 600s 超时。可先在本机运行 `npm run yt-dlp:fetch`，把两个架构的二进制预下载到 `vendor/yt-dlp/`（断点续传 + 多节点轮换 + sha256 校验，可重复运行）。随后 `npm run runtime-base:push` 构建基座时会优先 COPY 本地文件、跳过网络；预置缺失或校验失败才回退原下载。`vendor/yt-dlp/` 未被 `.dockerignore` 排除，会进入构建上下文（约 80MB）。
+
 * **命名卷**：`tv-box-drpy-run`（DRPY socket 运行时目录，重建即重新生成）；`tv-box-android-app-data`（Android 登录凭证与 WebView 数据，删除或换新卷会丢失登录状态）。
 
 * **不要改的路径**：fnOS 上的宿主数据目录 `/var/apps/bao-tv-box/shares/bao-tv-box/data` 与日志文件 `/var/log/apps/bao-tv-box.log` 属于 fnOS 应用契约（`appname=bao-tv-box`，卸载脚本会校验），与容器/镜像改名无关；日志文件必须先存在且是普通文件，否则 Docker 会建成同名目录导致容器起不来。部署到非 fnOS 主机时改成自己的路径即可。
@@ -99,8 +103,27 @@ SQLite（订阅、源状态、收藏、历史、进度、播放列表、跳过�
 | `GET /t4` | 只含一个聚合站 `main`（名称「server聚合」，`api` 指向 `/t4/main`） |
 | `GET /t4/subscription` | 与 `/t4` 完全相同，兼容旧客户端 |
 | `GET /t4/sites` | 聚合站 + 每个内部源一个独立站；`key` 为 `<sourceId>@<subscriptionId>`，`api` 为 `/t4/<URL 编码后的 key>` |
+| `GET /t4/sites-socket` | 与 `/t4/sites` 相同的站点，顶层额外带 `socket` 标记：LG-TVbox 识别后改用 WebSocket 订阅链路（`api` 仍是 HTTP，作为回退） |
 
 站点字段固定为 `type: 4`、`searchable: 1`、`quickSearch: 1`、`filterable: 1`、`ext: ""`。
+
+#### WebSocket 加速链路（可选，与 HTTP 双链路并存）
+
+> **定位**：这是一条**为 LG-TVbox 调用而做的可选优化链路**，不是必需功能。本项目自有的网页 TV UI 仍走原有 HTTP 链路；只有 TVBox 系的外部电视客户端（目前是 LG-TVbox）在订阅 `/t4/sites-socket` 并识别 `socket` 标记后，才会改走 WebSocket。两条链路并存、互不影响：不支持的客户端继续用 HTTP，功能与体验都不变。
+
+它优化的是「多源逐条返回」的体验：聚合搜索、首页逐源订阅时，HTTP 链路要等服务端把所有源跑完才返回一次；WebSocket 则让每个源的查询独立订阅、结果一到就推给客户端渲染，首包更快出画、慢源不阻塞其余结果，同时省去大量短连接握手。
+
+`/t4/sites-socket` 返回的 `socket` 形如 `{"url":"ws://<host>:<port>/socket","protocol":1}`，`url` 按客户端访问订阅时的 Host 动态生成。仅支持该协议的客户端（如新版本 LG-TVbox）会：识别标记 → 连 `ws://<host>:<port>/socket` → 把查询以订阅消息发出 → 收到即渲染；未识别的客户端忽略 `socket` 字段，站点 `api` 照常走 HTTP，**完全向后兼容**。
+
+`WS /socket` 协议（JSON 文本帧，全局单条连接、按 `requestId` 路由并发订阅）：
+
+| 方向 | 报文 |
+| --- | --- |
+| 客户端 → 服务端 | `{requestId, token, action, siteKey, args}`；`action` ∈ `home`/`category`/`search`/`detail`/`play`，`args` 为对应 query 参数 |
+| 服务端 → 客户端 | `{requestId, token, done:true, payload}`，每条订阅返回即推一包（首包清 loading、后续递增追加） |
+| 心跳 | 客户端 `{type:"ping"}` → 服务端 `{type:"pong"}` |
+
+服务端把每条订阅还原成一次标准 `GET /t4/:siteKey?<args>` 并通过内部 `app.inject` 执行，因此**首页/分类/搜索/详情/播放、缓存、超时口径、Android 串行闸门全部与 HTTP 链路共用同一套实现**，无重复逻辑。搜索多源时客户端对每个源发一条订阅，Android 源仍由 executor 的串行闸门排队（peak=1），不会并发打到 bridge。客户端断线自动重连（指数退避）、拒绝/服务关闭会提示，任何订阅失败都会降级回 HTTP，不会让 loading 卡住。
 
 * **独立站必须带订阅 ID**：不同订阅里的同名源否则会生成完全相同的 `key` 与 `api`，客户端去重后只剩一个，且请求会回落到主订阅。`siteKey` 不带 `@` 时按默认（主）订阅解析。
 
@@ -113,7 +136,7 @@ SQLite（订阅、源状态、收藏、历史、进度、播放列表、跳过�
 | 操作 | query | 说明 |
 | --- | --- | --- |
 | 首页 | `filter=true` | 返回 `class`（分类）+ `list`（第一个分类第一页的推荐位）。聚合站最多并入前 6 个源 |
-| 搜索 | `wd=<关键词>&pg=<页>` | 不缓存。聚合站最多并入前 24 个可搜索源 |
+| 搜索 | `wd=<关键词>&pg=<页>` | 不缓存。统一按 `quick=true` 搜索（苹果CMS/drpy 源只有快速模式才返回结果），聚合站搜索全部可搜索源（不截断），单源超时 15 秒独立失败，慢源不影响其余结果 |
 | 详情 | `ac=detail&ids=<id[,id...]>` | 只取第一个 id；`ids` 优先于 `t` |
 | 分类列表 | `ac=detail\|videolist\|list&t=<分类>&pg=<页>&extend=<JSON>` | `extend` 为对象且含 `filters` 时并入筛选参数 |
 | 播放 | `flag=<线路>&play=<剧集地址>` | 恒返回 `parse: 0`；需要 Referer/Cookie/Origin 的地址改走 `/stream` 反代补头 |
@@ -128,15 +151,16 @@ SQLite（订阅、源状态、收藏、历史、进度、播放列表、跳过�
 
 ### 时间预算与缓存
 
-LG-TVbox 的 `Http.get` 默认超时 15 秒，服务端所有预算以「必须小于 15 秒」为硬约束：
+LG-TVbox 的 `Http.get` 默认超时已放宽到 45 秒（慢网环境需要）；服务端首页、播放等链路仍按「小于 15 秒」设计以保证快速出画，只有聚合搜索是例外（见下表）：
 
 | 项目 | 预算 |
 | --- | --- |
-| 单次 Spider 调用（源列表 / 分类 / 列表 / 搜索 / 详情） | 10 秒 |
+| 单次 Spider 调用（源列表 / 分类 / 列表 / 详情） | 10 秒 |
+| 搜索单源（聚合站与单站） | 15 秒，独立失败不拖垮整次搜索；搜索不设总时限，全部源跑完才返回 |
 | 聚合首页单项 | 3.5 秒 |
 | 聚合首页总预算 | 8.5 秒，到点先返回已完成部分，在途任务继续跑完供下次缓存使用 |
 | 播放解析 | 12 秒 |
-| 聚合并发 | 源列表与搜索 4，首页 4 |
+| 聚合并发 | 源列表 4，搜索 10，首页 4 |
 
 首页与分类列表走 15 分钟内存缓存（最多 256 条）；搜索与播放地址不缓存（地址多带动态 Token 或时间戳）。T4 播放路径不经过 `/api/player/resolve` 的解析结果缓存。
 

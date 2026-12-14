@@ -1,5 +1,8 @@
 pluginManagement {
     repositories {
+        // 国内构建优先走镜像，避免 google()/mavenCentral() 跨境拉取拖慢 APK 阶段。
+        maven { url "https://maven.aliyun.com/repository/google" }
+        maven { url "https://maven.aliyun.com/repository/public" }
         google()
         mavenCentral()
         gradlePluginPortal()
@@ -9,6 +12,8 @@ pluginManagement {
 dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
     repositories {
+        maven { url "https://maven.aliyun.com/repository/google" }
+        maven { url "https://maven.aliyun.com/repository/public" }
         google()
         mavenCentral()
     }

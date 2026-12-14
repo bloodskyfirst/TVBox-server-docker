@@ -45,6 +45,11 @@ final class SpiderExecutionGuard {
     }
 
     <T> T call(Callable<T> operation, String label) throws Exception {
+        // 看门狗已决定重启进程后，不再接收新任务：否则 kill 前的 200ms 窗口里
+        // 队列中的下一个任务会开始执行并覆盖 ACTIVE_SOURCE_KEY，导致重启后误判归因。
+        if (restartScheduled.get()) {
+            throw new IllegalStateException("Android Spider 正在重启，请稍后重试（" + label + "）");
+        }
         final Future<T> future;
         try {
             future = executor.submit(operation);
@@ -57,10 +62,12 @@ final class SpiderExecutionGuard {
             return future.get(EXECUTION_TIMEOUT_SECONDS, TimeUnit.SECONDS);
         } catch (TimeoutException error) {
             long elapsedSeconds = Math.max(1L, (System.currentTimeMillis() - startedAt) / 1000L);
-            // 先记下"这次是看门狗自己杀的"，重启后据此跳过 24 小时隔离，避免一次超时废掉一个源。
+            // 先抢占重启标志：一旦决定重启，后续 call 立即被拒，不再推进队列中的下一个任务。
+            boolean firstRestart = restartScheduled.compareAndSet(false, true);
+            // 记下"这次是看门狗自己杀的"，重启后据此跳过 24 小时隔离，避免一次超时废掉一个源。
             SpiderCrashCircuitBreaker.markWatchdogRestart();
             future.cancel(true);
-            scheduleProcessRestart(label, elapsedSeconds);
+            if (firstRestart) scheduleProcessRestart(label, elapsedSeconds);
             throw new IllegalStateException("Android Spider 执行超过 " + EXECUTION_TIMEOUT_SECONDS
                     + " 秒（源 " + label + "，耗时 " + elapsedSeconds + " 秒），桥接服务正在重启");
         } catch (InterruptedException error) {
@@ -80,7 +87,6 @@ final class SpiderExecutionGuard {
     }
 
     private void scheduleProcessRestart(String label, long elapsedSeconds) {
-        if (!restartScheduled.compareAndSet(false, true)) return;
         Log.e(TAG, "Spider watchdog timed out label=" + label + ", elapsed=" + elapsedSeconds + "s; restarting bridge process");
         Thread restart = new Thread(() -> {
             try {

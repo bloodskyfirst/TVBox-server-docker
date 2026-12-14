@@ -558,7 +558,7 @@ describe("FPK packaging assets", () => {
       `buildx build -f ${join(rootDir, "Dockerfile")} -t registry.example.com/baotvbox/bao-tv-box:20260701 --provenance=false --output=type=registry,oci-mediatypes=false --platform linux/amd64`
     );
     expect(dockerLogText).toContain(
-      `buildx build -f ${join(rootDir, "Dockerfile.android-spider")} -t registry.example.com/baotvbox/bao-tv-box-android-spider:20260701 --provenance=false --output=type=registry,oci-mediatypes=false --platform linux/amd64`
+      `buildx build -f ${join(rootDir, "Dockerfile.android-spider")} -t registry.example.com/baotvbox/bao-tv-box-android-spider:20260701 --provenance=false --output=type=registry,oci-mediatypes=true,compression=gzip --platform linux/amd64`
     );
     expect(dockerLogText).toContain(`--label org.opencontainers.image.version=${readAppVersion()}`);
     expect(dockerLogText).toContain(`--label org.opencontainers.image.version=${readAndroidSpiderVersion()}`);
@@ -600,7 +600,7 @@ describe("FPK packaging assets", () => {
       `buildx build -f ${join(rootDir, "Dockerfile")} -t bloodskyfirst/tvbox-server:${readAppVersion()} -t bloodskyfirst/tvbox-server:latest --provenance=false --output=type=registry,oci-mediatypes=false --platform linux/amd64,linux/arm64`
     );
     expect(dockerLogText).toContain(
-      `buildx build -f ${join(rootDir, "Dockerfile.android-spider")} -t bloodskyfirst/tvbox-server-android-spider:${readAndroidSpiderVersion()} -t bloodskyfirst/tvbox-server-android-spider:latest --provenance=false --output=type=registry,oci-mediatypes=false --platform linux/amd64,linux/arm64`
+      `buildx build -f ${join(rootDir, "Dockerfile.android-spider")} -t bloodskyfirst/tvbox-server-android-spider:${readAndroidSpiderVersion()} -t bloodskyfirst/tvbox-server-android-spider:latest --provenance=false --output=type=registry,oci-mediatypes=true,compression=gzip --platform linux/amd64,linux/arm64`
     );
     expect(dockerLogText).toContain(`--label org.opencontainers.image.version=${readAppVersion()}`);
     expect(dockerLogText).toContain(`--label org.opencontainers.image.version=${readAndroidSpiderVersion()}`);

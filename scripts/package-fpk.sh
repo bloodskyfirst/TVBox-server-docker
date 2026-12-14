@@ -9,6 +9,13 @@ FRONTEND_DIST_DIR="${ROOT_DIR}/dist/public"
 FNPACK_BIN="${FNPACK:-$(command -v fnpack || true)}"
 DOCKER_BIN="${DOCKER:-$(command -v docker || true)}"
 IMAGE_PLATFORM="${IMAGE_PLATFORM:-linux/amd64,linux/arm64}"
+# android-spider 可单独指定平台：只做 arm64 时可跳过 Houdini amd64 基座与跨架构 COPY，明显更快。
+ANDROID_IMAGE_PLATFORM="${ANDROID_IMAGE_PLATFORM:-$IMAGE_PLATFORM}"
+# 主镜像沿用 Docker schema2 media type（已验证可推送）。
+REGISTRY_OUTPUT="${REGISTRY_OUTPUT:-type=registry,oci-mediatypes=false}"
+# android-spider 的基座（ghcr.io Android SDK / ReDroid）含 zstd 压缩层；用 oci-mediatypes=false
+# 导出时会把 zstd 层当 gzip 读，触发 "magic number mismatch"。改用 OCI media type 并显式 gzip 重压缩。
+ANDROID_REGISTRY_OUTPUT="${ANDROID_REGISTRY_OUTPUT:-type=registry,oci-mediatypes=true,compression=gzip}"
 USE_RUNTIME_BASE="${USE_RUNTIME_BASE:-1}"
 RUNTIME_BASE_CONFIG="${ROOT_DIR}/scripts/runtime-base.env"
 ANDROID_SPIDER_VERSION_FILE="${ROOT_DIR}/android-spider-bridge/VERSION"
@@ -163,7 +170,7 @@ build_docker_image() {
     if [ -z "$custom_tag" ] && [ "$push_latest" != "0" ]; then
       build_args+=(-t "$latest_image")
     fi
-    build_args+=(--provenance=false --output=type=registry,oci-mediatypes=false)
+    build_args+=(--provenance=false --output="$REGISTRY_OUTPUT")
     if [ -n "$IMAGE_PLATFORM" ]; then
       build_args+=(--platform "$IMAGE_PLATFORM")
     fi
@@ -189,15 +196,17 @@ if [ "${BUILD_IMAGE:-0}" = "1" ] || [ "${PUSH_IMAGE:-0}" = "1" ]; then
 
   (
     cd "$ROOT_DIR"
-    build_docker_image \
-      "$APP_IMAGE" \
-      "$LATEST_IMAGE" \
-      "${IMAGE_TAG:-}" \
-      "${PUSH_LATEST_IMAGE:-1}" \
-      "$VERSION" \
-      "${DOCKERFILE_ARGS[@]}"
-    if [ "$BUILD_ANDROID_IMAGE" = "1" ]; then
+    if [ "${SKIP_APP_IMAGE:-0}" != "1" ]; then
       build_docker_image \
+        "$APP_IMAGE" \
+        "$LATEST_IMAGE" \
+        "${IMAGE_TAG:-}" \
+        "${PUSH_LATEST_IMAGE:-1}" \
+        "$VERSION" \
+        "${DOCKERFILE_ARGS[@]}"
+    fi
+    if [ "$BUILD_ANDROID_IMAGE" = "1" ]; then
+      REGISTRY_OUTPUT="$ANDROID_REGISTRY_OUTPUT" IMAGE_PLATFORM="$ANDROID_IMAGE_PLATFORM" build_docker_image \
         "$ANDROID_IMAGE" \
         "$ANDROID_LATEST_IMAGE" \
         "${ANDROID_IMAGE_TAG:-}" \

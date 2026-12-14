@@ -223,14 +223,16 @@ describe("GET /t4/:siteKey 五类请求", () => {
     await app.close();
   });
 
-  it("搜索 wd 返回 page/list", async () => {
+  it("搜索 wd 返回 page/list；即使客户端传 quick=0，也强制按 quick=true 搜索", async () => {
     const adapter = createMockAdapter();
     const { app } = await createT4App(adapter);
     const response = await app.inject({ method: "GET", url: "/t4/siteA?wd=%E6%B5%8B%E8%AF%95&quick=0&pg=1" });
     const body = response.json();
     expect(body.page).toBe(1);
     expect(body.list[0].vod_id).toBe("vod-1");
-    expect(adapter.searchMediaPage).toHaveBeenCalledWith(expect.objectContaining({ keyword: "测试", quick: false, sourceId: "siteA" }));
+    // 对齐原生 /api/search：苹果CMS/drpy 源只有 quick=true 才返回搜索结果，
+    // 不能相信客户端传来的 quick=0（否则「搜 100+ 源却 0 结果」）。
+    expect(adapter.searchMediaPage).toHaveBeenCalledWith(expect.objectContaining({ keyword: "测试", quick: true, sourceId: "siteA" }));
     await app.close();
   });
 
@@ -461,6 +463,36 @@ describe("跨订阅聚合与重名消歧", () => {
     expect(result[0]).toEqual({ displayName: "同名 单2", tag: "单2" });
     expect(result[1]).toEqual({ displayName: "同名 多5", tag: "多5" });
     expect(result[2]).toEqual({ displayName: "独名" });
+  });
+
+  it("聚合搜索遍历全部可搜索源，不截断到前 24 个", async () => {
+    // 30 个源全部可搜索：旧实现只取前 24 个，第 25 个之后的源永远搜不到。
+    const sources = Array.from({ length: 30 }, (_unused, index) => createSource(`src-${index}`, `源${index}`));
+    const { app, contexts } = await createMultiContextApp([{ subscriptionId: "sub-a", kind: "single", sources }]);
+    const response = await app.inject({ method: "GET", url: "/t4/main?wd=%E6%B5%8B%E8%AF%95&pg=1" });
+    const body = response.json();
+    // 每个 mock 源都返回 1 条结果，30 个源应全部参与搜索。
+    expect(body.list).toHaveLength(30);
+    expect(contexts[0].adapter.searchMediaPage).toHaveBeenCalledTimes(30);
+    await app.close();
+  });
+
+  it("聚合搜索单源失败不影响其余源的结果", async () => {
+    const sources = [createSource("fast-1", "快源一"), createSource("fast-2", "快源二"), createSource("broken", "坏源")];
+    const { app, contexts } = await createMultiContextApp([{ subscriptionId: "sub-a", kind: "single", sources }]);
+    // 坏源搜索直接抛错；快源正常返回。单源失败必须被跳过而不是拖垮整次搜索。
+    const adapter = contexts[0]!.adapter as MockAdapter;
+    adapter.searchMediaPage.mockImplementation(async (input: { sourceId: string }) => {
+      if (input.sourceId === "broken") throw new Error("源接口不可用");
+      return { items: [createItem(`vod-${input.sourceId}`, `结果-${input.sourceId}`, input.sourceId)], page: 1, pageCount: 1 };
+    });
+    const response = await app.inject({ method: "GET", url: "/t4/main?wd=%E6%B5%8B%E8%AF%95&pg=1" });
+    const body = response.json();
+    // 坏源失败被跳过，两个快源的结果照常返回。
+    expect(body.list).toHaveLength(2);
+    expect(body.list.map((vod: { type_name: string }) => vod.type_name)).toContain("快源一");
+    expect(body.list.map((vod: { type_name: string }) => vod.type_name)).toContain("快源二");
+    await app.close();
   });
 });
 

@@ -1,0 +1,83 @@
+# 自托管运行时基座，用于替代腾讯云 CCR 上的 ccr.ccs.tencentyun.com/baotvbox/bao-tv-box。
+#
+# 产物必须与根目录 Dockerfile 里 prod-deps + yt-dlp-download + runtime-base 三层完全等价：
+#   1. /app/node_modules —— 生产依赖，按 TARGETARCH 分架构编译。
+#      better-sqlite3 等原生模块 amd64/arm64 二进制互不通用，必须在目标架构下 npm ci。
+#   2. ffmpeg / ca-certificates / curl / evtest / v4l-utils / libasound2 系统包。
+#   3. yt-dlp（版本与 sha256 与根目录 Dockerfile 保持一致）。
+#   4. package*.json 与 NODE_ENV=production。
+#
+# Dockerfile.release 会 FROM 本镜像，只 COPY dist 与脚本，不再执行 npm ci。
+# 构建命令见 scripts/build-runtime-base.sh，务必用 buildx 双架构推送。
+
+ARG TARGETARCH
+
+FROM node:22-bookworm AS prod-deps
+WORKDIR /app
+COPY package*.json ./
+RUN npm ci --omit=dev --foreground-scripts \
+  && npm cache clean --force
+
+FROM --platform=$BUILDPLATFORM node:22-bookworm-slim AS yt-dlp-download-base
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends ca-certificates curl \
+  && rm -rf /var/lib/apt/lists/*
+
+FROM yt-dlp-download-base AS yt-dlp-download
+ARG TARGETARCH
+ARG YT_DLP_VERSION=2026.07.04
+ARG YT_DLP_SHA256_AMD64=6bbb3d314cde4febe36e5fa1d55462e29c974f63444e707871834f6d8cc210ae
+ARG YT_DLP_SHA256_ARM64=b6ce97646773070d7a7ffd6bbbdcaecb47c48483909c54c915bf08a7a9b5e0b1
+ARG YT_DLP_GITHUB_PROXY=https://gh-proxy.com/
+# 下载阶段固定使用构建机架构，避免在 QEMU 目标架构层中执行网络请求。
+# 优先使用本机预置的 vendor/yt-dlp/<asset>（由 npm run yt-dlp:fetch 下载并校验），
+# 命中且 sha256 一致时完全跳过网络；缺失或校验失败才回退到 GitHub 下载。
+COPY vendor/yt-dlp/ /prebuilt-yt-dlp/
+RUN set -eu; \
+  case "$TARGETARCH" in \
+    amd64) yt_dlp_asset="yt-dlp_linux"; yt_dlp_sha256="$YT_DLP_SHA256_AMD64" ;; \
+    arm64) yt_dlp_asset="yt-dlp_linux_aarch64"; yt_dlp_sha256="$YT_DLP_SHA256_ARM64" ;; \
+    *) echo "unsupported yt-dlp architecture: $TARGETARCH" >&2; exit 1 ;; \
+  esac; \
+  prebuilt="/prebuilt-yt-dlp/$yt_dlp_asset"; \
+  if [ -f "$prebuilt" ] && echo "${yt_dlp_sha256}  $prebuilt" | sha256sum --check --status; then \
+    echo "using prebuilt yt-dlp: $yt_dlp_asset"; \
+    cp "$prebuilt" /yt-dlp; \
+  else \
+    echo "prebuilt yt-dlp missing or invalid, downloading: $yt_dlp_asset"; \
+    yt_dlp_url="https://github.com/yt-dlp/yt-dlp/releases/download/${YT_DLP_VERSION}/${yt_dlp_asset}"; \
+    if ! curl --http1.1 --fail --location --retry 1 --retry-all-errors \
+      --connect-timeout 15 --max-time 600 --speed-limit 1024 --speed-time 20 \
+      "${YT_DLP_GITHUB_PROXY}${yt_dlp_url}" --output /yt-dlp; then \
+      curl --http1.1 --fail --location --retry 1 --retry-all-errors \
+        --connect-timeout 15 --max-time 600 --speed-limit 1024 --speed-time 20 \
+        "$yt_dlp_url" --output /yt-dlp; \
+    fi; \
+  fi; \
+  echo "${yt_dlp_sha256}  /yt-dlp" | sha256sum --check --strict; \
+  chmod 0755 /yt-dlp
+
+FROM node:22-bookworm-slim AS runtime-base
+ARG DEBIAN_MIRROR=http://mirrors.tuna.tsinghua.edu.cn/debian
+ARG DEBIAN_SECURITY_MIRROR=http://mirrors.tuna.tsinghua.edu.cn/debian-security
+# 纯 API 网关运行时：视频解码由客户端完成。
+# - 不安装 mpv/weston/chromium 及其图形库；
+# - ffmpeg 仅用于音频兜底转码（DTS/TrueHD -> AAC）；
+# - evtest/v4l-utils 保留给 CEC/遥控诊断，libasound2 保留给音频设备探测。
+RUN set -eu; \
+  sed -i \
+    -e "s@http://deb.debian.org/debian-security@$DEBIAN_SECURITY_MIRROR@g" \
+    -e "s@http://deb.debian.org/debian@$DEBIAN_MIRROR@g" \
+    /etc/apt/sources.list.d/debian.sources; \
+  runtime_packages="ffmpeg ca-certificates curl evtest v4l-utils libasound2"; \
+  apt-get update; \
+  apt-get install -y --no-install-recommends $runtime_packages; \
+  rm -rf /var/lib/apt/lists/*
+COPY --from=yt-dlp-download /yt-dlp /usr/local/bin/yt-dlp
+RUN chmod 0755 /usr/local/bin/yt-dlp; \
+  /usr/local/bin/yt-dlp --version
+
+ENV NODE_ENV=production
+WORKDIR /app
+COPY package*.json ./
+COPY --from=prod-deps /app/node_modules ./node_modules

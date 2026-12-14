@@ -35,6 +35,20 @@ export interface AndroidBridgeGatewayOptions {
   upstreamPort: number;
 }
 
+interface Destroyable {
+  readonly destroyed: boolean;
+  destroy(error?: Error): void;
+}
+
+function destroyQuietly(target: Destroyable | null | undefined): void {
+  if (!target || target.destroyed) return;
+  try {
+    target.destroy();
+  } catch {
+    // 关闭路径必须幂等；destroy() 本身不应再制造新的 error 事件。
+  }
+}
+
 function filteredHeaders(input: IncomingHttpHeaders): IncomingHttpHeaders {
   const output: IncomingHttpHeaders = {};
   for (const [rawName, value] of Object.entries(input)) {
@@ -47,8 +61,9 @@ function filteredHeaders(input: IncomingHttpHeaders): IncomingHttpHeaders {
 }
 
 function sendJsonError(response: ServerResponse, statusCode: number, message: string, extraHeaders: Record<string, string> = {}): void {
+  if (response.destroyed || response.writableEnded) return;
   if (response.headersSent) {
-    response.destroy(new Error(message));
+    destroyQuietly(response);
     return;
   }
   const payload = JSON.stringify({ error: message });
@@ -116,10 +131,15 @@ async function forwardHttpRequest(
     response.writeHead(upstreamResponse.statusCode ?? 502, filteredHeaders(upstreamResponse.headers));
     upstreamResponse.pipe(response);
   });
-  upstream.once("error", (error) => sendJsonError(response, 502, `公网请求失败：${error.message}`));
-  request.once("aborted", () => upstream.destroy(new Error("Android 代理客户端已断开")));
-  response.once("close", () => {
-    if (!response.writableEnded) upstream.destroy(new Error("Android 代理响应已关闭"));
+  let upstreamFailed = false;
+  upstream.on("error", (error) => {
+    if (upstreamFailed) return;
+    upstreamFailed = true;
+    sendJsonError(response, 502, `公网请求失败：${error.message}`);
+  });
+  request.on("aborted", () => destroyQuietly(upstream));
+  response.on("close", () => {
+    if (!response.writableEnded) destroyQuietly(upstream);
   });
   request.pipe(upstream);
 }
@@ -152,14 +172,17 @@ function connectToAddress(record: PublicNetworkAddress, port: number, timeoutMs:
     const socket = createConnection({ family: record.family, host: record.address, port });
     const timeout = setTimeout(() => socket.destroy(new Error("连接公网目标超时")), timeoutMs);
     timeout.unref?.();
-    const onError = (error: Error): void => {
+    let settled = false;
+    socket.on("error", (error: Error) => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timeout);
       reject(error);
-    };
-    socket.once("error", onError);
-    socket.once("connect", () => {
+    });
+    socket.on("connect", () => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timeout);
-      socket.removeListener("error", onError);
       resolve(socket);
     });
   });
@@ -178,6 +201,7 @@ async function connectToFirstAvailable(records: PublicNetworkAddress[], port: nu
 }
 
 async function openConnectTunnel(request: IncomingMessage, clientSocket: Duplex, head: Buffer, options: Required<AndroidForwardProxyOptions>): Promise<void> {
+  clientSocket.on("error", () => destroyQuietly(clientSocket));
   let target: { hostname: string; port: number };
   try {
     target = parseConnectAuthority(request.url ?? "");
@@ -202,12 +226,22 @@ async function openConnectTunnel(request: IncomingMessage, clientSocket: Duplex,
     return;
   }
 
+  let tunnelClosed = false;
+  const closeTunnel = (): void => {
+    if (tunnelClosed) return;
+    tunnelClosed = true;
+    destroyQuietly(upstream);
+    destroyQuietly(clientSocket);
+  };
+  upstream.on("error", closeTunnel);
+  clientSocket.on("error", closeTunnel);
+  upstream.on("close", closeTunnel);
+  clientSocket.on("close", closeTunnel);
+
   clientSocket.write("HTTP/1.1 200 Connection Established\r\nProxy-Agent: BaoTvBox-Android-Egress\r\n\r\n");
-  if (head.byteLength > 0) {
+  if (head.byteLength > 0 && !upstream.destroyed) {
     upstream.write(head);
   }
-  upstream.once("error", () => clientSocket.destroy());
-  clientSocket.once("error", () => upstream.destroy());
   upstream.pipe(clientSocket);
   clientSocket.pipe(upstream);
 }
@@ -223,11 +257,14 @@ export function createAndroidForwardProxyServer(input: AndroidForwardProxyOption
     resolveAddresses: input.resolveAddresses ?? resolvePublicAddresses
   };
   const server = createServer((request, response) => {
+    request.on("error", () => destroyQuietly(response));
+    response.on("error", () => destroyQuietly(request));
     void forwardHttpRequest(request, response, options.resolveAddresses).catch((error: unknown) => {
       sendJsonError(response, 502, error instanceof Error ? error.message : "Android 公网代理失败");
     });
   });
   server.on("connect", (request, clientSocket, head) => {
+    clientSocket.on("error", () => destroyQuietly(clientSocket));
     void openConnectTunnel(request, clientSocket, head, options).catch((error: unknown) => {
       writeConnectError(clientSocket, 502, error instanceof Error ? error.message : "Android CONNECT 代理失败");
     });
@@ -245,6 +282,8 @@ export function createAndroidBridgeGatewayServer(options: AndroidBridgeGatewayOp
   }
   let upstreamWasReachable = false;
   const server = createServer((request, response) => {
+    request.on("error", () => destroyQuietly(response));
+    response.on("error", () => destroyQuietly(request));
     if (request.method !== "GET" && request.method !== "HEAD" && request.method !== "POST") {
       sendJsonError(response, 405, "Android Bridge 网关只允许 GET、HEAD 或 POST");
       return;
@@ -278,16 +317,19 @@ export function createAndroidBridgeGatewayServer(options: AndroidBridgeGatewayOp
         upstreamWasReachable = true;
       });
     });
-    upstream.once("error", (error) =>
+    let upstreamFailed = false;
+    upstream.on("error", (error) => {
+      if (upstreamFailed) return;
+      upstreamFailed = true;
       sendJsonError(response, 503, `Android Spider 未就绪：${error.message}`, {
         "retry-after": "1",
         "x-baotvbox-android-gateway": "unavailable",
         "x-baotvbox-android-state": upstreamWasReachable ? "unhealthy" : "starting"
-      })
-    );
-    request.once("aborted", () => upstream.destroy(new Error("BaoTvBox 已取消 Android 请求")));
-    response.once("close", () => {
-      if (!response.writableEnded) upstream.destroy(new Error("BaoTvBox Android 响应已关闭"));
+      });
+    });
+    request.on("aborted", () => destroyQuietly(upstream));
+    response.on("close", () => {
+      if (!response.writableEnded) destroyQuietly(upstream);
     });
     request.pipe(upstream);
   });

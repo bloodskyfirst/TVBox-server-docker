@@ -12,7 +12,7 @@ TvBoxServer is a TV-oriented media app that runs on fnOS / NAS and ships as Dock
 
 ```
 Browser TV UI / LAN devices / T4 clients such as LG-TVbox
-        |  REST API + static pages + /t4 protocol
+        |  REST API + static pages + /t4 protocol (HTTP / WebSocket subscriptions)
         v  host port (8088 by default, changeable in the install wizard)
 +--------------------------------------------------------------+
 | tv-box-server main service - fixed 8088 inside the container  |
@@ -61,6 +61,10 @@ Naming conventions:
 
 * **Use immutable date tags** (such as `20261208`) instead of relying on `:latest`. Deploy locally with `docker compose up -d --no-build --pull never`; on a remote server run `docker compose pull` and then `up -d`.
 
+* **Self-hostable runtime base**: fast-release images (`Dockerfile.release`) reuse a prebuilt base containing architecture-specific production `node_modules` (native modules such as `better-sqlite3`), system packages and yt-dlp. The base digest and dependency fingerprint are pinned in `scripts/runtime-base.env`, which by default points at the project author's Tencent CCR. To remove that external dependency and host the base on your own Docker Hub, run `npm run docker:login` then `npm run runtime-base:push` (multi-arch `buildx`, pushing `bloodskyfirst/bao-tv-box-runtime-base`); the script writes the new digest and fingerprint back to `scripts/runtime-base.env` automatically. Subsequent releases with `USE_RUNTIME_BASE=1` (default) build from your own base; published images are always self-contained and never depend on the base registry being online. The `USE_RUNTIME_BASE=0` full build from `Dockerfile` remains available as a fallback.
+
+* **Pre-download yt-dlp (optional speedup)**: fetching yt-dlp from GitHub during a base build often runs below 100KB/s in mainland China and hits the in-build 600s timeout. Run `npm run yt-dlp:fetch` locally first to place both architecture binaries in `vendor/yt-dlp/` (resume + multi-mirror rotation + sha256 check, safe to re-run). `npm run runtime-base:push` then prefers the local files and skips the network; it falls back to the original download only when the prebuilt file is missing or fails verification. `vendor/yt-dlp/` is not excluded by `.dockerignore` and enters the build context (~80MB).
+
 * **Named volumes**: `tv-box-drpy-run` (DRPY socket runtime directory, regenerated on recreate) and `tv-box-android-app-data` (Android credentials and WebView data — deleting it or switching to a fresh volume loses login state).
 
 * **Paths you must not rename**: on fnOS the host data directory `/var/apps/bao-tv-box/shares/bao-tv-box/data` and the log file `/var/log/apps/bao-tv-box.log` belong to the fnOS app contract (`appname=bao-tv-box`, validated by the uninstall script) and are unrelated to container/image renames. The log file must already exist as a regular file, otherwise Docker creates a directory with that name and the container fails to start. On a non-fnOS host, point them at your own paths.
@@ -102,8 +106,27 @@ The main service serves its own REST API and the TVBox `type=4` protocol on the 
 | `GET /t4` | One aggregate site `main` (named "server聚合", `api` points at `/t4/main`) |
 | `GET /t4/subscription` | Identical to `/t4`, kept for older clients |
 | `GET /t4/sites` | The aggregate site plus one standalone site per internal source; `key` is `<sourceId>@<subscriptionId>` and `api` is `/t4/<URL-encoded key>` |
+| `GET /t4/sites-socket` | Same sites as `/t4/sites`, plus a top-level `socket` marker: clients that understand it switch to the WebSocket subscription link (`api` stays HTTP as a fallback) |
 
 Site fields are fixed: `type: 4`, `searchable: 1`, `quickSearch: 1`, `filterable: 1`, `ext: ""`.
+
+#### WebSocket acceleration (optional, coexists with HTTP)
+
+> **Purpose**: this is an **optional optimization path built for LG-TVbox clients**, not a required feature. The project's own web TV UI keeps using the original HTTP link; only external TVBox clients (currently LG-TVbox) that subscribe to `/t4/sites-socket` and recognize the `socket` marker switch to WebSocket. Both links coexist without interfering: clients that do not support it keep using HTTP with unchanged functionality and behaviour.
+
+What it optimizes is the "stream results back source by source" experience: over HTTP, aggregate search and per-source home subscriptions wait until the server finishes every source before returning once; over WebSocket, each source's query is an independent subscription whose result is pushed to the client as soon as it arrives — first paint is faster, slow sources no longer block the rest, and many short-lived handshakes are avoided.
+
+`/t4/sites-socket` returns a `socket` field like `{"url":"ws://<host>:<port>/socket","protocol":1}`, with `url` generated from the Host used to fetch the subscription. Only clients supporting this protocol (e.g. newer LG-TVbox) act on it: detect the marker → connect to `ws://<host>:<port>/socket` → send queries as subscriptions → render on arrival. Clients that ignore `socket` keep using the HTTP `api` unchanged — **fully backward compatible**.
+
+`WS /socket` protocol (JSON text frames, one global connection, concurrent subscriptions routed by `requestId`):
+
+| Direction | Message |
+| --- | --- |
+| client → server | `{requestId, token, action, siteKey, args}`; `action` ∈ `home`/`category`/`search`/`detail`/`play`, `args` are the corresponding query params |
+| server → client | `{requestId, token, done:true, payload}`, one push per subscription as soon as it completes (first result clears loading, later ones append incrementally) |
+| heartbeat | client `{type:"ping"}` → server `{type:"pong"}` |
+
+Each subscription is restored to a standard `GET /t4/:siteKey?<args>` and executed via internal `app.inject`, so **home/category/search/detail/play, caching, timeout policy and the Android serialization gate all reuse the exact same implementation as HTTP** — no duplicated logic. For multi-source search the client sends one subscription per source; Android sources still queue through the executor's serialization gate (peak=1) and never hit the bridge concurrently. The client auto-reconnects with exponential backoff, surfaces a prompt on refusal/server shutdown, and falls back to HTTP on any subscription failure so loading never stalls.
 
 * **Standalone sites must carry the subscription ID**: otherwise same-named sources from different subscriptions would produce identical `key` and `api`, the client would deduplicate them down to one, and requests would fall back to the primary subscription. A `siteKey` without `@` resolves against the default (primary) subscription.
 
@@ -116,7 +139,7 @@ Site fields are fixed: `type: 4`, `searchable: 1`, `quickSearch: 1`, `filterable
 | Operation | Query | Notes |
 | --- | --- | --- |
 | Home | `filter=true` | Returns `class` (categories) plus `list` (first page of the first category as recommendations). The aggregate site merges at most the first 6 sources |
-| Search | `wd=<keyword>&pg=<page>` | Never cached. The aggregate site merges at most the first 24 searchable sources |
+| Search | `wd=<keyword>&pg=<page>` | Never cached. Always searches with `quick=true` (AppleCMS/drpy sources only return results in quick mode); the aggregate site searches every searchable source (no truncation); each source has an independent 15 s timeout so a slow one never sinks the rest |
 | Detail | `ac=detail&ids=<id[,id...]>` | Only the first id is used; `ids` takes precedence over `t` |
 | Category list | `ac=detail\|videolist\|list&t=<category>&pg=<page>&extend=<JSON>` | When `extend` is an object containing `filters`, those are merged into the filter parameters |
 | Play | `flag=<line>&play=<episode url>` | Always answers `parse: 0`; addresses that require Referer/Cookie/Origin are rewritten to the `/stream` proxy so the headers are added server-side |
@@ -131,15 +154,16 @@ Site fields are fixed: `type: 4`, `searchable: 1`, `quickSearch: 1`, `filterable
 
 ### Time budgets and caching
 
-LG-TVbox's `Http.get` times out after 15 seconds, so every server-side budget is bound by "must stay under 15 seconds":
+LG-TVbox's `Http.get` timeout has been relaxed to 45 seconds (needed on slow networks). Server-side home/play paths still target "under 15 seconds" for a fast first frame; aggregate search is the only exception (see below):
 
 | Item | Budget |
 | --- | --- |
-| A single Spider call (source list / categories / list / search / detail) | 10 s |
+| A single Spider call (source list / categories / list / detail) | 10 s |
+| One search source (aggregate and per-source sites) | 15 s — fails independently without sinking the whole search; search has no total deadline and answers only after every source finishes |
 | One aggregate home item | 3.5 s |
 | Aggregate home total | 8.5 s — returns whatever has finished, in-flight work keeps running for the next cache fill |
 | Play resolution | 12 s |
-| Aggregate concurrency | 4 for source list and search, 4 for home |
+| Aggregate concurrency | 4 for source list, 10 for search, 4 for home |
 
 Home and category lists use a 15-minute in-memory cache (256 entries max); search results and play addresses are never cached (they usually carry dynamic tokens or timestamps). The T4 play path does not go through the resolve cache of `/api/player/resolve`.
 

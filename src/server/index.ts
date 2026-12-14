@@ -1,4 +1,5 @@
 import fastifyStatic from "@fastify/static";
+import websocket from "@fastify/websocket";
 import Fastify, { type FastifyInstance, LogController } from "fastify";
 import { existsSync } from "node:fs";
 import { posix, resolve } from "node:path";
@@ -11,6 +12,7 @@ import {
   type HardwareDefaultDetectionResult
 } from "./hardwareDefaultDetection";
 import { registerRoutes } from "./routes";
+import { registerT4SocketRoutes } from "./t4SocketRoutes";
 import { isRoutinePollingRequest } from "./systemLogs";
 import type { RuntimeDisplaySettings } from "../shared/system";
 
@@ -140,7 +142,11 @@ export async function createApp(config: BaoTvBoxConfig, options: CreateAppOption
     logger: options.logger ?? true
   });
 
+  await app.register(websocket);
   await registerRoutes(app, config);
+  // T4 WebSocket 加速链路：必须在 websocket 插件注册后单独挂载，
+  // 与 registerRoutes 解耦以免未装插件的测试实例注册失败。
+  registerT4SocketRoutes(app);
 
   const publicDir = options.publicDir ?? resolve("dist/public");
   if (existsSync(publicDir)) {

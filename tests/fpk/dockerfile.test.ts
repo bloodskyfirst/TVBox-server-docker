@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 
@@ -6,6 +6,9 @@ const rootDir = resolve(import.meta.dirname, "../..");
 const dockerfile = readFileSync(resolve(rootDir, "Dockerfile"), "utf8");
 const releaseDockerfile = readFileSync(resolve(rootDir, "Dockerfile.release"), "utf8");
 const androidDockerfile = readFileSync(resolve(rootDir, "Dockerfile.android-spider"), "utf8");
+const runtimeBaseDockerfile = readFileSync(resolve(rootDir, "Dockerfile.runtime-base"), "utf8");
+const runtimeBaseScript = readFileSync(resolve(rootDir, "scripts/build-runtime-base.sh"), "utf8");
+const ytDlpFetchScript = readFileSync(resolve(rootDir, "scripts/fetch-yt-dlp.sh"), "utf8");
 const dockerIgnore = readFileSync(resolve(rootDir, ".dockerignore"), "utf8");
 const androidSpiderVersion = readFileSync(resolve(rootDir, "android-spider-bridge/VERSION"), "utf8").trim();
 const gradleWrapper = readFileSync(resolve(rootDir, "android-spider-bridge/gradle/wrapper/gradle-wrapper.properties"), "utf8");
@@ -28,6 +31,10 @@ const spiderInteractionManager = readFileSync(
 const catVodProxy = readFileSync(resolve(rootDir, "android-spider-bridge/app/src/main/java/com/github/catvod/Proxy.java"), "utf8");
 const spiderCrashCircuitBreaker = readFileSync(
   resolve(rootDir, "android-spider-bridge/app/src/main/java/com/baotvbox/spiderbridge/SpiderCrashCircuitBreaker.java"),
+  "utf8"
+);
+const spiderExecutionGuard = readFileSync(
+  resolve(rootDir, "android-spider-bridge/app/src/main/java/com/baotvbox/spiderbridge/SpiderExecutionGuard.java"),
   "utf8"
 );
 const spiderInitRc = readFileSync(resolve(rootDir, "android-spider-bridge/docker/baotvbox-spider.rc"), "utf8");
@@ -89,6 +96,11 @@ describe("Dockerfile", () => {
     expect(androidDockerfile).toContain("ARG ANDROID_NDK_VERSION=26.3.11579264");
     expect(androidDockerfile).toContain('sdkmanager --install "ndk;${ANDROID_NDK_VERSION}"');
     expect(gradleWrapper).toContain("networkTimeout=60000");
+    // 预置 Gradle 发行包：构建不依赖联网下载，规避构建环境继承本地代理时拿到截断 zip。
+    expect(existsSync(resolve(rootDir, "vendor/gradle/gradle-8.7-bin.zip"))).toBe(true);
+    expect(existsSync(resolve(rootDir, "vendor/gradle/gradle-8.7-bin.zip.sha256"))).toBe(true);
+    expect(androidDockerfile).toContain("COPY vendor/gradle/ /opt/gradle/");
+    expect(androidDockerfile).toContain("distributionUrl=file\\\\:/opt/gradle/gradle-8.7-bin.zip");
     expect(androidDockerfile).toContain("./gradlew --no-daemon :app:assembleRelease");
     expect(androidDockerfile).toContain("ARG TARGETARCH");
     expect(androidDockerfile).toMatch(/FROM --platform=linux\/amd64 erstt\/redroid:12\.0\.0_houdini_WSA@sha256:[a-f0-9]{64} AS runtime-amd64/);
@@ -200,6 +212,14 @@ describe("Dockerfile", () => {
     expect(spiderCrashCircuitBreaker).toContain("ACTIVE_FAILURE_KEY");
     expect(spiderCrashCircuitBreaker).toContain("ACTIVE_LEASE_TIMEOUT_MS");
     expect(spiderCrashCircuitBreaker).toContain("retainsInteractionLease");
+    // 看门狗归因竞态：时间戳标记 + 新鲜窗口，避免 kill 延迟窗口内下一个任务被误隔离。
+    expect(spiderExecutionGuard).toContain("restartScheduled.get()");
+    expect(spiderExecutionGuard).toContain("restartScheduled.compareAndSet(false, true)");
+    expect(spiderExecutionGuard).toContain("SpiderCrashCircuitBreaker.markWatchdogRestart()");
+    expect(spiderCrashCircuitBreaker).toContain("WATCHDOG_KILL_AT_KEY");
+    expect(spiderCrashCircuitBreaker).toContain("WATCHDOG_MARK_FRESH_MS");
+    expect(spiderCrashCircuitBreaker).toContain("watchdogInitiated");
+    expect(spiderCrashCircuitBreaker).toContain("lease cleared without quarantine");
     expect(bridgeHttpServer).toContain('"/v1/spider/failure"');
     expect(bridgeHttpServer).toContain("describeFailure(source.sourceKey, source.api, source.jar)");
   });
@@ -360,6 +380,53 @@ describe("Dockerfile", () => {
     expect(containerEntrypointScript).not.toContain("display_supervisor_pid");
   });
 
+  it("builds a self-hosted runtime base equivalent to the legacy Tencent CCR base", () => {
+    // 基座必须包含分架构生产 node_modules：better-sqlite3 原生模块 amd64/arm64 不通用。
+    expect(runtimeBaseDockerfile).toContain("FROM node:22-bookworm AS prod-deps");
+    expect(runtimeBaseDockerfile).toContain("RUN npm ci --omit=dev --foreground-scripts");
+    expect(runtimeBaseDockerfile).toContain("COPY --from=prod-deps /app/node_modules ./node_modules");
+    expect(runtimeBaseDockerfile).toContain("FROM node:22-bookworm-slim AS runtime-base");
+    // yt-dlp 版本与 sha256 必须与主 Dockerfile 对齐，避免基座与发版层能力不一致。
+    for (const pinned of [
+      "2026.07.04",
+      "6bbb3d314cde4febe36e5fa1d55462e29c974f63444e707871834f6d8cc210ae",
+      "b6ce97646773070d7a7ffd6bbbdcaecb47c48483909c54c915bf08a7a9b5e0b1"
+    ]) {
+      expect(runtimeBaseDockerfile).toContain(pinned);
+      expect(dockerfile).toContain(pinned);
+    }
+    expect(runtimeBaseDockerfile).toContain("COPY --from=yt-dlp-download /yt-dlp /usr/local/bin/yt-dlp");
+    // 预置优先：本机预下载的二进制命中 sha256 后直接 COPY，跳过 GitHub 慢下载。
+    expect(runtimeBaseDockerfile).toContain("COPY vendor/yt-dlp/ /prebuilt-yt-dlp/");
+    expect(runtimeBaseDockerfile).toContain("sha256sum --check --status");
+    expect(runtimeBaseDockerfile).toContain('prebuilt="/prebuilt-yt-dlp/$yt_dlp_asset"');
+    expect(runtimeBaseDockerfile).toContain('cp "$prebuilt" /yt-dlp');
+    expect(runtimeBaseDockerfile).toContain('"${YT_DLP_GITHUB_PROXY}${yt_dlp_url}"');
+    expect(runtimeBaseDockerfile).toContain('runtime_packages="ffmpeg ca-certificates curl evtest v4l-utils libasound2"');
+    expect(runtimeBaseDockerfile).toContain("ENV NODE_ENV=production");
+    expect(runtimeBaseDockerfile).toContain("WORKDIR /app");
+    // 基座不含 dist：dist 由发版层 Dockerfile.release 覆盖，基座只提供依赖与运行时。
+    expect(runtimeBaseDockerfile).not.toContain("COPY --from=build /app/dist");
+  });
+
+  it("pushes the runtime base as a multi-arch manifest and pins runtime-base.env atomically", () => {
+    expect(runtimeBaseScript).toContain('-f "$RUNTIME_BASE_DOCKERFILE"');
+    expect(runtimeBaseScript).toContain("--target runtime-base");
+    expect(runtimeBaseScript).toContain('--platform "$IMAGE_PLATFORM"');
+    expect(runtimeBaseScript).toContain("linux/amd64,linux/arm64");
+    expect(runtimeBaseScript).toContain("--output=type=registry,oci-mediatypes=false");
+    expect(runtimeBaseScript).toContain("buildx imagetools inspect");
+    expect(runtimeBaseScript).toContain("/^[[:space:]]*Digest:[[:space:]]*sha256:/");
+    expect(runtimeBaseScript).toContain("^sha256:[a-f0-9]{64}$");
+    // 指纹计算必须与 package-fpk.sh / 测试一致，只统计生产依赖。
+    expect(runtimeBaseScript).toContain("delete root.devDependencies");
+    expect(runtimeBaseScript).toContain("value.dev !== true");
+    expect(runtimeBaseScript).toContain("RUNTIME_BASE_IMAGE=${PINNED_IMAGE}");
+    expect(runtimeBaseScript).toContain("RUNTIME_BASE_DEPENDENCY_SHA256=${DEPENDENCY_SHA256}");
+    expect(runtimeBaseScript).toContain('mv "$TMP_CONFIG" "$RUNTIME_BASE_CONFIG"');
+    expect(packageJson.scripts ?? {}).toHaveProperty("runtime-base:push");
+  });
+
   it("keeps runtime settings compatibility while retiring local playback", () => {
     expect(containerEntrypointScript).toContain("BAOTVBOX_HARDWARE_PROFILE:-auto");
     expect(containerEntrypointScript).toContain("resolve_hardware_profile");
@@ -378,5 +445,25 @@ describe("Dockerfile", () => {
     expect(containerEntrypointScript).not.toContain("BAOTVBOX_REMOTE_DEVICE");
     expect(containerEntrypointScript).not.toContain("--input-conf=/app/config/mpv-input.conf");
     expect(containerEntrypointScript).not.toContain("--script=/app/config/mpv-control-overlay.lua");
+  });
+
+  it("pre-downloads yt-dlp locally with resume and sha256 verification", () => {
+    expect(ytDlpFetchScript).toContain('ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"');
+    expect(ytDlpFetchScript).toContain('DEST_DIR="${ROOT_DIR}/vendor/yt-dlp"');
+    expect(ytDlpFetchScript).toContain('VERSION="2026.07.04"');
+    expect(ytDlpFetchScript).toContain("6bbb3d314cde4febe36e5fa1d55462e29c974f63444e707871834f6d8cc210ae");
+    expect(ytDlpFetchScript).toContain("b6ce97646773070d7a7ffd6bbbdcaecb47c48483909c54c915bf08a7a9b5e0b1");
+    // 断点续传与多节点轮换，跨过国内链路的单次超时。
+    expect(ytDlpFetchScript).toContain("-C -");
+    expect(ytDlpFetchScript).toContain("yt-dlp_linux_aarch64");
+    expect(ytDlpFetchScript).toContain('fetch_asset "yt-dlp_linux"');
+    expect(ytDlpFetchScript).toContain('fetch_asset "yt-dlp_linux_aarch64"');
+    expect(ytDlpFetchScript).toContain('sha256sum "$file"');
+    // 已校验通过的文件跳过，保证可重复运行。
+    expect(ytDlpFetchScript).toContain("[skip] $asset 已存在且 sha256 校验通过");
+    expect(packageJson.scripts ?? {}).toHaveProperty("yt-dlp:fetch");
+    // 预置目录不得被 .dockerignore 排除，否则 COPY 拿不到文件。
+    expect(dockerIgnore).not.toMatch(/vendor\/yt-dlp/);
+    expect(dockerIgnore).not.toMatch(/vendor/);
   });
 });

@@ -157,6 +157,14 @@ export class AndroidSpiderServiceExecutor implements AndroidSpiderExecutor {
   private readonly startupRetryDelaysMs: readonly number[];
   private readonly timeoutMs: number;
   private readonly token: string;
+  /**
+   * Android bridge 侧只有 1 个 JAR 执行 worker（SpiderExecutionGuard.WORKER_COUNT=1）。
+   * 前端并发搜索会把多路 csp_* 请求同时压到这里，超过 bridge 的 8 个排队位后触发
+   * "当前请求过多"，进而 45s 看门狗杀进程、误隔离无辜源。这里在服务端把发往 bridge 的
+   * 执行请求收敛成单路：与 bridge 的真实能力匹配，队列永不溢出。HTTP/DRPY 源不经过
+   * 本 executor，不受影响。代理请求拿到响应头即释放闸门，不会让长流阻塞后续调用。
+   */
+  private executionTail: Promise<void> = Promise.resolve();
   readonly proxyBaseUrl: string;
 
   constructor(options: AndroidSpiderServiceExecutorOptions) {
@@ -178,6 +186,16 @@ export class AndroidSpiderServiceExecutor implements AndroidSpiderExecutor {
       authorization: this.token ? `Bearer ${this.token}` : "",
       "content-type": "application/json"
     };
+  }
+
+  /** 把一次 bridge 调用挂到串行链尾，无论成功失败都释放下一个等待者。 */
+  private serialize<T>(operation: () => Promise<T>): Promise<T> {
+    const result = this.executionTail.then(operation, operation);
+    this.executionTail = result.then(
+      () => undefined,
+      () => undefined
+    );
+    return result;
   }
 
   private async fetchWithStartupRetry(url: string, init: RequestInit, signal: AbortSignal, allowRetry = true): Promise<Response> {
@@ -257,76 +275,87 @@ export class AndroidSpiderServiceExecutor implements AndroidSpiderExecutor {
   }
 
   async execute(input: AndroidSpiderExecuteInput, signal?: AbortSignal): Promise<unknown> {
-    const request = createRequestController(signal, this.timeoutMs);
-    try {
-      let response: Response;
+    // 只有一个 Bridge 调用能进入"建连+读取结果"阶段；其余在服务端排队，避免打满 bridge 单 worker。
+    // 客户端取消的等待者仍在队列里占位，但拿到执行权后会立刻感知 signal 并快速失败。
+    return this.serialize(async () => {
+      if (signal?.aborted) throw signal.reason ?? new Error("Android Spider 请求已取消");
+      const request = createRequestController(signal, this.timeoutMs);
       try {
-        response = await this.fetchWithStartupRetry(
-          `${this.serviceUrl}/v1/spider/execute`,
+        let response: Response;
+        try {
+          response = await this.fetchWithStartupRetry(
+            `${this.serviceUrl}/v1/spider/execute`,
+            {
+              body: JSON.stringify(input),
+              headers: this.requestHeaders(),
+              method: "POST"
+            },
+            request.controller.signal,
+            input.operation !== "action"
+          );
+        } catch (error) {
+          if (input.operation !== "action" || request.controller.signal.aborted) throw error;
+          const reason = error instanceof Error && error.message ? error.message : "Android 进程或连接异常退出";
+          const diagnosed = this.bridgeWasReady ? await this.diagnoseInterruptedAction(input.source, request.controller.signal) : "";
+          // action 可能已经清理 Cookie、提交登录或触发授权，连接中断后绝不能自动重放副作用。
+          throw new Error(`Android Spider 登录动作中断：${diagnosed || reason}；为避免重复操作，本次不会自动重试`);
+        }
+        if (response.ok) this.bridgeWasReady = true;
+        const body = await readLimitedResponseText(response);
+        if (input.operation === "action" && response.status === 503 && response.headers.get("x-baotvbox-android-gateway") === "unavailable") {
+          const reason = readServiceErrorReason(body, response.status);
+          const diagnosed = this.bridgeWasReady ? await this.diagnoseInterruptedAction(input.source, request.controller.signal) : "";
+          throw new Error(`Android Spider 登录动作中断：${diagnosed || reason}；为避免重复操作，本次不会自动重试`);
+        }
+        return parseServicePayload(body, response.status).result;
+      } finally {
+        request.dispose();
+      }
+    });
+  }
+
+  async interact(input: AndroidSpiderInteractionInput, signal?: AbortSignal): Promise<unknown> {
+    return this.serialize(async () => {
+      if (signal?.aborted) throw signal.reason ?? new Error("Android Spider 请求已取消");
+      const request = createRequestController(signal, this.timeoutMs);
+      try {
+        const response = await this.fetchWithStartupRetry(
+          `${this.serviceUrl}/v1/spider/interaction`,
           {
             body: JSON.stringify(input),
             headers: this.requestHeaders(),
             method: "POST"
           },
           request.controller.signal,
-          input.operation !== "action"
+          false
         );
-      } catch (error) {
-        if (input.operation !== "action" || request.controller.signal.aborted) throw error;
-        const reason = error instanceof Error && error.message ? error.message : "Android 进程或连接异常退出";
-        const diagnosed = this.bridgeWasReady ? await this.diagnoseInterruptedAction(input.source, request.controller.signal) : "";
-        // action 可能已经清理 Cookie、提交登录或触发授权，连接中断后绝不能自动重放副作用。
-        throw new Error(`Android Spider 登录动作中断：${diagnosed || reason}；为避免重复操作，本次不会自动重试`);
+        if (response.ok) this.bridgeWasReady = true;
+        const body = await readLimitedResponseText(response);
+        return parseServicePayload(body, response.status).result;
+      } finally {
+        request.dispose();
       }
-      if (response.ok) this.bridgeWasReady = true;
-      const body = await readLimitedResponseText(response);
-      if (input.operation === "action" && response.status === 503 && response.headers.get("x-baotvbox-android-gateway") === "unavailable") {
-        const reason = readServiceErrorReason(body, response.status);
-        const diagnosed = this.bridgeWasReady ? await this.diagnoseInterruptedAction(input.source, request.controller.signal) : "";
-        throw new Error(`Android Spider 登录动作中断：${diagnosed || reason}；为避免重复操作，本次不会自动重试`);
-      }
-      return parseServicePayload(body, response.status).result;
-    } finally {
-      request.dispose();
-    }
-  }
-
-  async interact(input: AndroidSpiderInteractionInput, signal?: AbortSignal): Promise<unknown> {
-    const request = createRequestController(signal, this.timeoutMs);
-    try {
-      const response = await this.fetchWithStartupRetry(
-        `${this.serviceUrl}/v1/spider/interaction`,
-        {
-          body: JSON.stringify(input),
-          headers: this.requestHeaders(),
-          method: "POST"
-        },
-        request.controller.signal,
-        false
-      );
-      if (response.ok) this.bridgeWasReady = true;
-      const body = await readLimitedResponseText(response);
-      return parseServicePayload(body, response.status).result;
-    } finally {
-      request.dispose();
-    }
+    });
   }
 
   async proxy(input: AndroidSpiderProxyInput, signal?: AbortSignal): Promise<Response> {
-    const request = createRequestController(signal, this.timeoutMs);
-    try {
-      return await this.fetchWithStartupRetry(
-        `${this.serviceUrl}/v1/spider/proxy`,
-        {
-          body: JSON.stringify(input),
-          headers: this.requestHeaders(),
-          method: "POST"
-        },
-        request.controller.signal
-      );
-    } finally {
-      // 这里只限制建立代理响应的时间；媒体响应体由主服务直接流式转发，不在内存中缓冲。
-      request.dispose();
-    }
+    return this.serialize(async () => {
+      if (signal?.aborted) throw signal.reason ?? new Error("Android Spider 请求已取消");
+      const request = createRequestController(signal, this.timeoutMs);
+      try {
+        return await this.fetchWithStartupRetry(
+          `${this.serviceUrl}/v1/spider/proxy`,
+          {
+            body: JSON.stringify(input),
+            headers: this.requestHeaders(),
+            method: "POST"
+          },
+          request.controller.signal
+        );
+      } finally {
+        // 只限制建立代理响应的时间；拿到响应头即释放串行闸门，媒体响应体由主服务直接流式转发。
+        request.dispose();
+      }
+    });
   }
 }

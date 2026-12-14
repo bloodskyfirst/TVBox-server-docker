@@ -197,6 +197,17 @@ async function performRequestAtAddress(
   };
 
   return new Promise((resolve, reject) => {
+    let settled = false;
+    const fail = (error: Error): void => {
+      if (settled) return;
+      settled = true;
+      reject(error);
+    };
+    const succeed = (value: { body: Buffer; headers: IncomingHttpHeaders; statusCode: number }): void => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
     const requestOptions: RequestOptions = {
       family: resolved.family,
       headers,
@@ -219,10 +230,11 @@ async function performRequestAtAddress(
         }
         chunks.push(chunk);
       });
-      response.on("end", () => resolve({ body: Buffer.concat(chunks), headers: response.headers, statusCode: response.statusCode ?? 500 }));
+      response.on("end", () => succeed({ body: Buffer.concat(chunks), headers: response.headers, statusCode: response.statusCode ?? 500 }));
+      response.on("error", fail);
     });
     request.setTimeout(options.timeoutMs, () => request.destroy(new Error("上游请求超时")));
-    request.once("error", reject);
+    request.on("error", fail);
     request.end(body);
   });
 }

@@ -306,4 +306,45 @@ describe("Android Spider service executor", () => {
       })
     );
   });
+
+  it("serializes bridge executions so concurrent searches never exceed the single JAR worker", async () => {
+    let inFlight = 0;
+    let peak = 0;
+    const fetchImpl = vi.fn(async () => {
+      inFlight += 1;
+      peak = Math.max(peak, inFlight);
+      await new Promise<void>((resolve) => setTimeout(resolve, 15));
+      inFlight -= 1;
+      return new Response('{"result":{"list":[]}}', { status: 200 });
+    }) as unknown as typeof fetch;
+    const executor = new AndroidSpiderServiceExecutor({
+      fetchImpl,
+      serviceUrl: "http://android-spider.local:9979"
+    });
+
+    // 模拟前端 10 路并发搜索全部命中 Android 源。
+    await Promise.all(
+      Array.from({ length: 10 }, () => executor.execute({ ...executeInput, operation: "search" }))
+    );
+    expect(fetchImpl).toHaveBeenCalledTimes(10);
+    expect(peak).toBe(1);
+  });
+
+  it("keeps the serialization chain alive after a failed bridge execution", async () => {
+    let calls = 0;
+    const fetchImpl = vi.fn(async () => {
+      calls += 1;
+      if (calls === 1) throw new TypeError("connect ECONNREFUSED");
+      return new Response('{"result":{"list":[]}}', { status: 200 });
+    }) as unknown as typeof fetch;
+    const executor = new AndroidSpiderServiceExecutor({
+      fetchImpl,
+      serviceUrl: "http://android-spider.local:9979",
+      startupRetryDelaysMs: []
+    });
+
+    await expect(executor.execute({ ...executeInput, operation: "search" })).rejects.toThrow();
+    await expect(executor.execute({ ...executeInput, operation: "search" })).resolves.toEqual({ list: [] });
+    expect(calls).toBe(2);
+  });
 });
